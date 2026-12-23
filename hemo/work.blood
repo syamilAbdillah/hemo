@@ -1,0 +1,283 @@
+/// Runs a model's views, policies and timers, and installs them.
+namespace hemo
+
+@derive(Copy)
+pub struct WorkOptions {
+    /// Deliveries handled per claim.
+    pub batch: u64 = 100
+    /// Must be longer than one batch of a view, or one event of `consume`. Too short only repeats work.
+    pub lease_ms: u64 = 30_000
+    /// For `consume_batch`: wait this long for a full batch.
+    pub wait_ms: u64 = 0
+    /// For views, taps and timers. A policy has its own.
+    pub retry: Retry = Retry {}
+}
+
+/// One turn of every view, every policy and the scheduled commands. False if all had nothing to do.
+pub fn turn<M: Model>(m: M, o: WorkOptions = WorkOptions {}) -> bool needs { EventStore } fails { StoreError } {
+    let busy = false
+    for a in answer(m, .About).about {
+        for c in a.consumers {
+            if turn_one(m, a.kind, c, o)? { busy = true }
+        }
+        if !a.feed && send_due(m, a.kind, o)? { busy = true }
+    }
+    busy
+}
+
+priv fn turn_one<M: Model>(m: M, kind: str, c: Consumer, o: WorkOptions) -> bool needs { EventStore } fails { StoreError } {
+    match c.role {
+        .View => project(m, kind, c, o)?,
+        .Policy => run_policy(m, kind, c, o)?,
+        .Tap => false,
+    }
+}
+
+/// Turns until nothing is left that can be done now. For tests.
+pub fn drain<M: Model>(m: M, o: WorkOptions = WorkOptions {}) needs { EventStore } fails { StoreError } { while turn(m, o)? {} }
+
+priv fn claim_options(o: WorkOptions, retry: Retry) -> ClaimOptions {
+    ClaimOptions { limit: o.batch, lease_ms: o.lease_ms, claims: retry.claims, wait_ms: o.wait_ms }
+}
+
+priv fn note_batch(what: str, b: Batch, outcome: str, events: u64, since: u64) needs { EventStore } {
+    if b.items.len() == 0 { return }
+    let m = b.items[0].meta
+    EventStore.note(Note { what: what.clone(), name: b.consumer.clone(), outcome: outcome.clone(), events, since, command_id: m.command_id.clone(), root: m.root.clone() })
+}
+
+/// Folds one key's waiting events into a view. The state, the events it emits and the acknowledgement
+/// are one write, so a repeated delivery never counts twice.
+priv fn project<M: Model>(m: M, kind: str, c: Consumer, o: WorkOptions) -> bool needs { EventStore } fails { StoreError } {
+    let since = EventStore.started()
+    let .Some(b) = EventStore.claim(c.name, claim_options(WorkOptions { wait_ms: 0, ..o }, o.retry))? else { return false }
+    let a = answer(m, .Project { kind: kind.clone(), consumer: c.name.clone(), state: b.state.clone(), items: b.items.clone() })
+    if a.done > 0 {
+        let emit = if a.emitted.len() > 0 { Option<Commit>.Some(emission(m, b, a.emitted)?) } else { Option<Commit>.None }
+        let keep = if a.done < b.items.len() { o.lease_ms } else { 0 }
+        if !settled(try EventStore.ack(b, 0, a.done, .Some(a.text.clone()), keep, emit))? { note_batch("view", b, "lost", 0, since); return true }
+    }
+    if a.done < b.items.len() { retry_later(b, a.fault ?? "the view did not answer", o.retry)? }
+    note_batch("view", b, if a.done < b.items.len() { "failed" } else { "ok" }, a.done, since)
+    true
+}
+
+/// The commit that records a view's own events. Whoever holds the key's lease is their only writer.
+priv fn emission<M: Model>(m: M, b: Batch, emitted: Vec<(u64, str)>) -> Commit needs { EventStore } fails { StoreError } {
+    let kind = b.consumer.clone()
+    let stream = "$kind/${b.key}"
+    let expected = EventStore.load([stream.clone()], "")?.instances[0].version
+    let entries: Vec<Entry> = []
+    for i in 0..emitted.len() {
+        let cause = b.items[emitted[i].0].meta
+        entries.push(Entry { meta: Meta { stream: stream.clone(), seq: expected + i + 1, ..cause.clone() }, event: emitted[i].1.clone() })
+    }
+    let to = answer(m, .Routes { kind: kind.clone(), entries: entries.clone() })
+    if !to.known { fail StoreError.Invalid("$kind emits events: list it in the model with feed") }
+    if to.fault is .Some(why) { fail StoreError.Corrupt(why.clone()) }
+    let names: Vec<str> = []
+    for a in answer(m, .About).about { if a.kind == kind { for c in a.consumers { names.push(c.name.clone()) } } }
+    Commit {
+        stream: stream.clone(), command_id: "", receipt: .None, known: [Known { kind: kind.clone(), consumers: move names }],
+        parts: [Part { kind: move kind, stream: move stream, expected, state_version: 1, state: "null", entries: move entries, routes: to.routes.clone() }],
+    }
+}
+
+/// Hands one key's waiting events to `handle`, in order, acknowledging each after it returns `Ok`.
+///
+/// `handle` can run more than once for the same event, so pass `stream` and `seq` on as the
+/// idempotency key. False if nothing was claimable. After a rewrite, a tap also gets the events that
+/// changed: look at `change`.
+pub fn consume(name: str, o: WorkOptions, handle: (str, Delivery) -> Result<(), str>) -> bool needs { EventStore } fails { StoreError } {
+    each("tap", name, o, handle)?
+}
+
+priv fn each(what: str, name: str, o: WorkOptions, handle: (str, Delivery) -> Result<(), str>) -> bool needs { EventStore } fails { StoreError } {
+    let .Some(b) = EventStore.claim(name, claim_options(WorkOptions { wait_ms: 0, ..o }, o.retry))? else { return false }
+    let since = EventStore.started()
+    for i in 0..b.items.len() {
+        match handle(b.key, b.items[i]) {
+            .Err(why) => { retry_later(b, why, o.retry)?; note_batch(what, b, "failed", i, since); return true }
+            .Ok(_) => (),
+        }
+        let keep = if i + 1 < b.items.len() { o.lease_ms } else { 0 }
+        if !settled(try EventStore.ack(b, i, 1, .None, keep, .None))? { note_batch(what, b, "lost", i, since); return true }
+    }
+    note_batch(what, b, "ok", b.items.len(), since)
+    true
+}
+
+/// Like `consume`, with all of a key's waiting events at once, up to `o.batch`. They are acknowledged
+/// together, so after a failure all of them come again.
+///
+/// With `o.wait_ms`, a key waits until it has `o.batch` events or its oldest has waited that long.
+pub fn consume_batch(name: str, o: WorkOptions, handle: (str, Vec<Delivery>) -> Result<(), str>) -> bool needs { EventStore } fails { StoreError } {
+    let .Some(b) = EventStore.claim(name, claim_options(o, o.retry))? else { return false }
+    let since = EventStore.started()
+    match handle(b.key, b.items) {
+        .Err(why) => { retry_later(b, why, o.retry)?; note_batch("tap", b, "failed", 0, since) }
+        .Ok(_) => {
+            let done = settled(try EventStore.ack(b, 0, b.items.len(), .None, 0, .None))?
+            note_batch("tap", b, if done { "ok" } else { "lost" }, b.items.len(), since)
+        }
+    }
+    true
+}
+
+/// False when the lease went to another worker, which will redo the work.
+priv fn settled(r: Result<(), StoreError>) -> bool fails { StoreError } {
+    match r {
+        .Ok(_) => true,
+        .Err(.Conflict) => false,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn retry_later(b: Batch, why: str, retry: Retry) needs { EventStore } fails { StoreError } {
+    let _ = settled(try EventStore.nack(b, why, backoff(b.attempts, retry)))?
+}
+
+priv fn backoff(attempts: u64, retry: Retry) -> u64 {
+    let delay = retry.first_ms
+    for _ in 1..attempts {
+        if delay >= retry.max_ms { break }
+        delay = delay * 2
+    }
+    std.num.min<u64>(delay, retry.max_ms)
+}
+
+priv fn run_policy<M: Model>(m: M, kind: str, c: Consumer, o: WorkOptions) -> bool needs { EventStore } fails { StoreError } {
+    each("policy", c.name, WorkOptions { retry: c.retry, ..o }) { _key, d => react(m, kind, c.name, d) }?
+}
+
+/// Acts on one event without acknowledging it. Safe to repeat; `turn` is the usual way in.
+pub fn react<M: Model>(m: M, kind: str, policy: str, d: Delivery) -> Result<(), str> needs { EventStore } {
+    let a = answer(m, .React { kind: kind.clone(), consumer: policy.clone(), item: d.clone() })
+    if a.fault is .Some(why) { return .Err(why.clone()) }
+    if !a.known { return .Err("the model has no policy $policy") }
+    let actor = "policy:$policy"
+    for i in 0..a.acts.len() {
+        match a.acts[i] {
+            .Send { kind: to, command } => {
+                let id = "$policy:${d.meta.stream}:${d.meta.seq}:$i"
+                let why: Option<str> = match move send_json(m, to, id, command, SendOptions { final: true, actor: actor.clone(), root: d.meta.root.clone() }) {
+                    .Ok(_) => .None,
+                    .Err(.Rejected(json)) => .Some(json.clone()),
+                    .Err(err) => return .Err("$id: ${send_failure<str>(err)}"),
+                }
+                let back = answer(m, .Report { kind: kind.clone(), consumer: policy.clone(), item: d.clone(), index: i, why: move why })
+                if back.fault is .Some(f) { return .Err("$id: $f") }
+                for j in 0..back.commands.len() {
+                    // Not final: if it is refused, someone can fix the cause and `revive`.
+                    match move send_json(m, kind, "$id:$j", back.commands[j], SendOptions { final: false, actor: actor.clone(), root: d.meta.root.clone() }) {
+                        .Ok(_) => (),
+                        .Err(err) => return .Err("$id:$j: ${send_failure<str>(err)}"),
+                    }
+                }
+            }
+            .Schedule { kind: to, id, at_ms, command } => {
+                if (try EventStore.schedule(to, id, command, at_ms, d.meta.root)) is .Err(why) { return .Err(std.text.show(why)) }
+            }
+            .Unschedule { kind: to, id } => {
+                if (try EventStore.unschedule(to, id)) is .Err(why) { return .Err(std.text.show(why)) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Sends one scheduled command that is due. A rejection is final.
+priv fn send_due<M: Model>(m: M, kind: str, o: WorkOptions) -> bool needs { EventStore } fails { StoreError } {
+    let .Some(d) = EventStore.claim_due(kind, o.lease_ms, o.retry.claims)? else { return false }
+    let since = EventStore.started()
+    let trouble: Option<str> = match move send_json(m, kind, d.command_id(), d.command, SendOptions { final: true, actor: "timer", root: d.root.clone() }) {
+        .Ok(_) | .Err(.Rejected(_)) => .None,
+        .Err(err) => .Some(send_failure<str>(err)),
+    }
+    EventStore.note(Note { what: "timer", name: kind.clone(), outcome: if trouble is .None { "ok" } else { "failed" }, events: 0, since, command_id: d.command_id(), root: d.root.clone() })
+    let _ = match trouble {
+        .None => settled(try EventStore.finish(d))?,
+        .Some(why) => settled(try EventStore.postpone(d, why, backoff(d.attempts, o.retry)))?,
+    }
+    true
+}
+
+/// Mistakes in how a model is put together, in words. Empty is good.
+pub fn check<M: Model>(m: M) -> Vec<str> {
+    let all = answer(m, .About).about
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    let names: Vec<str> = []
+    for a in all {
+        if kinds.contains(a.kind) { out.push("${a.kind} is listed twice") }
+        if a.kind.contains("/") { out.push("${a.kind} has a / in its name") }
+        kinds.push(a.kind.clone())
+        for c in a.consumers {
+            if names.contains(c.name) { out.push("two consumers are called ${c.name}") }
+            names.push(c.name.clone())
+        }
+    }
+    for a in all {
+        if a.feed && !names.contains(a.kind) { out.push("${a.kind} is listed as a feed, but no aggregate has it as an emitting_view") }
+        for c in a.consumers {
+            let .Some(to) = c.target else { continue }
+            if !kinds.contains(to) {
+                out.push(if c.role == .View { "${c.name} emits events: list it in the model with feed" } else { "${c.name} sends commands to $to, which the model does not have" })
+            }
+        }
+    }
+    out
+}
+
+/// Installs every consumer that is not installed yet, and refills views that were emptied. Nothing is
+/// delivered to a consumer before this. Returns their names.
+///
+/// Every process that sends commands must already know the consumers; one that does not is refused with
+/// `Outdated` from here on. Safe to repeat, also after a crash halfway.
+pub fn install<M: Model>(m: M) -> Vec<str> needs { EventStore } fails { StoreError } {
+    let wrong = check(m)
+    if wrong.len() > 0 { fail StoreError.Invalid(std.text.join(wrong, "; ")) }
+    let done: Vec<str> = []
+    for a in answer(m, .About).about { for c in a.consumers { if install_one(m, a.kind, c)? { done.push(c.name.clone()) } } }
+    done
+}
+
+priv fn install_one<M: Model>(m: M, kind: str, c: Consumer) -> bool needs { EventStore } fails { StoreError } {
+    let change: Change = match EventStore.register(kind, c.name)? { .Open => return false, .New => .New, .Wiped => .Replayed }
+    if c.role == .View {
+        let after = ""
+        while EventStore.next_stream(kind, after)? is .Some(at) {
+            let keys: Vec<(u64, str)> = []
+            let seq: u64 = 0
+            while seq < at.version {
+                let page = EventStore.history(at.stream, seq, at.version, PAGE)?
+                if page.len() == 0 { break }
+                let to = answer(m, .Routes { kind: kind.clone(), entries: page.clone() })
+                if to.fault is .Some(why) { fail StoreError.Corrupt(why.clone()) }
+                for i in 0..page.len() { for r in to.routes[i] { if r.consumer == c.name { keys.push((page[i].meta.seq, r.key.clone())) } } }
+                seq = page[page.len() - 1].meta.seq
+            }
+            // `Conflict`: another `install` got here first and finished.
+            if !settled(try EventStore.refill(kind, c.name, at.stream, at.version, keys, change))? { return false }
+            after = at.stream.clone()
+        }
+    }
+    EventStore.open(kind, c.name)?
+    true
+}
+
+/// Folds a view again from all history. Its keys read as missing until their events are folded; to
+/// avoid that, install the view under a new name instead. If this is interrupted, `install` finishes it.
+pub fn rebuild<M: Model>(m: M, view: str) needs { EventStore } fails { StoreError } {
+    for a in answer(m, .About).about {
+        for c in a.consumers {
+            if c.name != view { continue }
+            if c.role != .View { fail StoreError.Invalid("$view is not a view") }
+            if c.target is .Some(_) { fail StoreError.Invalid("$view emits events, so it cannot be rebuilt: install it under a new name") }
+            EventStore.wipe(view)?
+            let _ = install_one(m, a.kind, c)?
+            return
+        }
+    }
+    fail StoreError.Invalid("the model has no view $view")
+}

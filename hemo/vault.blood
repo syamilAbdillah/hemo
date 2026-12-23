@@ -1,0 +1,112 @@
+/// Personal data inside events that can be destroyed without touching the events.
+///
+/// Every subject, such as a customer, has a key of its own, kept in the store and itself encrypted
+/// with the program's master key. `shred` destroys the subject's key: from then on nothing sealed for
+/// it can be read, in events, views, archives or backups taken without the `vault` table.
+///
+/// Seal before sending the command. `decide` and `evolve` only ever see the sealed text, and nothing
+/// can be decided from what is inside.
+///
+/// The cryptography comes from Blood's standard library, which has not been audited.
+namespace hemo
+
+/// Text that only `open_sealed` can read. Safe to put in commands and events.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Sealed { pub subject: str, pub box: str }
+
+/// 32 random bytes from outside the database, such as an environment variable. Losing them loses
+/// everything that was sealed.
+pub struct MasterKey { priv bytes: [u8; 32] }
+
+pub enum VaultError {
+    /// The master key is not 64 hex digits.
+    BadKey
+    /// The subject was shredded, so nothing more can be sealed for it.
+    Shredded
+    /// Sealed with another master key, or changed since.
+    Tampered
+    TooLong
+    NoRandom
+    Store(StoreError)
+}
+
+pub fn MasterKey.from_hex(hex: str) -> MasterKey fails { VaultError } {
+    MasterKey { bytes: key_of_bytes(std.enc.hex_decode_vec(hex) ?? fail VaultError.BadKey) ?? fail VaultError.BadKey }
+}
+
+priv fn key_of_bytes(v: Vec<u8>) -> Option<[u8; 32]> {
+    if v.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    .Some(out)
+}
+
+/// Seals `plain` for `subject`, making a key for a subject that is new. The same text gives the same
+/// result, so that a command can be repeated with its id. It also shows who has equal texts, so join
+/// short ones, such as a yes or no, with something unique.
+pub fn seal(master: MasterKey, subject: str, plain: str) -> Sealed needs { EventStore, std.sys.Random } fails { VaultError } {
+    let kept = match move (try EventStore.find_key(subject)) {
+        .Err(e) => fail VaultError.Store(e),
+        .Ok(.Some(k)) => k,
+        .Ok(.None) => {
+            // Any randomness will do as the nonce, since no other key is ever wrapped with this one.
+            let fresh = std.sys.Random.bytes(32) ?? fail VaultError.NoRandom
+            let wrapped = lock(wrapping(master, subject), subject, fresh)?
+            match move (try EventStore.keep_key(subject, wrapped)) {
+                .Err(e) => fail VaultError.Store(e),
+                .Ok(.None) => fail VaultError.Shredded,
+                .Ok(.Some(k)) => k,
+            }
+        }
+    }
+    let key = unlock(wrapping(master, subject), subject, kept) ?? fail VaultError.Tampered
+    Sealed { subject: subject.clone(), box: lock(key_of_bytes(key) ?? fail VaultError.Tampered, subject, text_bytes(plain))? }
+}
+
+/// `None` if the subject was shredded.
+pub fn open_sealed(master: MasterKey, s: Sealed) -> Option<str> needs { EventStore } fails { VaultError } {
+    let kept = match move (try EventStore.find_key(s.subject)) { .Err(e) => fail VaultError.Store(e), .Ok(k) => k }
+    let .Some(wrapped) = kept else { return .None }
+    let key = unlock(wrapping(master, s.subject), s.subject, wrapped) ?? fail VaultError.Tampered
+    let plain = unlock(key_of_bytes(key) ?? fail VaultError.Tampered, s.subject, s.box) ?? fail VaultError.Tampered
+    .Some(std.text.from_utf8_lossy(plain))
+}
+
+/// Makes everything sealed for `subject` unreadable, for good. True if there was anything. Programs
+/// that keep opened text elsewhere, and database backups, must be dealt with separately.
+pub fn shred(subject: str) -> bool needs { EventStore } fails { StoreError } { EventStore.shred_key(subject)? }
+
+/// A key of its own for each subject's key.
+priv fn wrapping(master: MasterKey, subject: str) -> [u8; 32] { std.hash.blake3_keyed(master.bytes, std.bytes.of_str("wrap $subject")) }
+
+/// Nonce and ciphertext, as base64. The nonce is a keyed digest of the text: it repeats only if the
+/// text does, and then the whole result is the same.
+priv fn lock(key: [u8; 32], subject: str, plain: Vec<u8>) -> str fails { VaultError } {
+    let digest = std.hash.blake3_keyed(std.hash.blake3_keyed(key, std.bytes.of_str("nonce")), plain)
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = digest[i] }
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(std.hash.blake3_keyed(key, std.bytes.of_str("text")), nonce, std.bytes.of_str(subject), plain, mut sealed) ?? fail VaultError.TooLong
+    let all: Vec<u8> = []
+    for b in nonce { all.push(b) }
+    for b in sealed.view_of() { all.push(b) }
+    std.enc.base64_str(all, .Standard)
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) { out.push(b) }
+    out
+}
+
+priv fn unlock(key: [u8; 32], subject: str, box: str) -> Option<Vec<u8>> {
+    let all = std.enc.base64_decode_vec(box, .Standard) ?? return .None
+    if all.len() < 28 { return .None }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = all[i] }
+    let plain = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(std.hash.blake3_keyed(key, std.bytes.of_str("text")), nonce, std.bytes.of_str(subject), all[12..all.len()], mut plain) ?? return .None
+    let out: Vec<u8> = []
+    for b in plain.view_of() { out.push(b) }
+    .Some(out)
+}

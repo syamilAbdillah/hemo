@@ -1,0 +1,111 @@
+namespace shop
+
+const O: hemo.WorkOptions = hemo.WorkOptions { lease_ms: 1000 }
+
+priv fn balance(id: str) -> u64 needs { hemo.EventStore } fails { hemo.StoreError } { hemo.state(account.ACCOUNT, id)?.state.balance }
+
+priv fn seed() needs { hemo.EventStore } fails { hemo.StoreError } {
+    let _ = hemo.install(Bank {})?
+    for id in ["a", "b"] {
+        let _ = hemo.send(account.ACCOUNT, "open-$id", account.Command.Open { id: id.clone() })
+        let _ = hemo.send(account.ACCOUNT, "fund-$id", account.Command.Deposit { id: id.clone(), amount: 100 })
+    }
+}
+
+test "an order is paid once, or cancelled when the account refuses" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        assert hemo.send(ORDER, "p1", Command.Place { id: "1", account: "a", amount: 60 }) is .Ok(_)
+        assert hemo.send(ORDER, "p2", Command.Place { id: "2", account: "a", amount: 60 }) is .Ok(_)
+        // The first worker charges the account and dies before it can acknowledge.
+        let .Some(dead) = hemo.EventStore.claim("payment", hemo.ClaimOptions { limit: 1, lease_ms: 1000 })? else { assert false; return }
+        assert hemo.react(Bank {}, "order", "payment", dead.items[0]) is .Ok(_)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        hemo.drain(Bank {}, O)?
+        assert hemo.state(ORDER, "1")?.state.status is .Paid
+        assert hemo.state(ORDER, "2")?.state.status is .Cancelled
+        assert balance("a")? == 40
+    }
+}
+
+test "one decision over an account and an order" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        assert buy_now("n1", "7", "a", 30) is .Ok(r) && r.recorded.len() == 2
+        assert buy_now("n1", "7", "a", 30) is .Ok(_)
+        assert buy_now("n2", "8", "a", 71) is .Err(.Rejected("Insufficient"))
+        assert balance("a")? == 70
+        assert hemo.state(ORDER, "7")?.state.status is .Paid && hemo.state(ORDER, "8")?.version == 0
+    }
+}
+
+priv fn go() needs { hemo.EventStore } fails { hemo.StoreError } {
+    while true {
+        hemo.drain(Bank {}, O)?
+        if !hemo.run_saga<Trip, str>(TRIP, O, { mut flow, t => trip(mut flow, t) })? { break }
+    }
+}
+
+priv fn plan(b: str) -> Trip { Trip { a: "a", b: b.clone(), each: 40, confirm_within_ms: 60_000 } }
+
+priv fn trip_status(id: str) -> str needs { hemo.EventStore } fails { hemo.StoreError } {
+    match hemo.saga_status<str>(TRIP, id)? { .NotStarted => "none", .Running => "running", .Undoing(why) => "undoing $why", .Done(out) => "done: $out", .Failed(why) => "failed: $why" }
+}
+
+test "a saga waits for a signal, and does every step once" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        assert trip_status("t")? == "none"
+        assert hemo.start(TRIP, "t", plan("b")) is .Ok(_)
+        assert hemo.start(TRIP, "t", plan("b")) is .Ok(_)
+        assert hemo.start(TRIP, "t", plan("x")) is .Err(_)
+        go()?
+        assert trip_status("t")? == "running" && balance("a")? == 60 && balance("b")? == 60
+        assert hemo.signal(TRIP, "t", "confirm", "mom") is .Ok(_)
+        go()?
+        assert trip_status("t")? == "done: confirmed by mom"
+        // The timer that is no longer needed changes nothing.
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        go()?
+        assert trip_status("t")? == "done: confirmed by mom" && balance("a")? == 60 && balance("b")? == 60
+    }
+}
+
+test "a saga that gives up undoes what it did, last first" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        assert hemo.start(TRIP, "late", plan("b")) is .Ok(_)
+        go()?
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        go()?
+        assert trip_status("late")? == "failed: nobody confirmed" && balance("a")? == 100 && balance("b")? == 100
+        let order: Vec<str> = []
+        for x in hemo.events(hemo.saga(TRIP), "late")? { if x.event is .Undone(left) { order.push("$left") } }
+        assert order == ["1", "0"]
+        // The second share is refused, so only the first is undone.
+        assert hemo.start(TRIP, "poor", plan("nobody")) is .Ok(_)
+        go()?
+        assert trip_status("poor")? == "failed: b cannot pay" && balance("a")? == 100
+        assert hemo.signal(TRIP, "poor", "confirm", "x") is .Err(_)
+    }
+}
+
+test "a saga whose worker dies halfway goes on where it was" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        assert hemo.start(TRIP, "t", plan("b")) is .Ok(_)
+        let tries: u64 = 0
+        // Fails between the two payments, five times.
+        for _ in 0..20 {
+            while hemo.run_saga<Trip, str>(TRIP, O, { mut f, t =>
+                tries += 1
+                if tries <= 5 {
+                    let _ = f.send("pay-a", account.ACCOUNT, account.Command.Withdraw { id: t.a.clone(), amount: t.each })?
+                    .Err(hemo.Halt.Retry("the process died"))
+                } else { trip(mut f, t) }
+            })? {}
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+        }
+        assert tries == 6 && trip_status("t")? == "running" && balance("a")? == 60 && balance("b")? == 60
+    }
+}

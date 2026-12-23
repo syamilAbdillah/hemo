@@ -1,0 +1,218 @@
+/// Ways to test a domain: one instance as a story, one instance in every reachable state, and the
+/// whole model under crashes. `pub` here is visible from every `_tests` file.
+namespace hemo
+
+/// One instance, without a store. `given` its past, `when` a command comes, `then` these events.
+///
+/// ```
+/// let s = hemo.story(account.ACCOUNT)
+/// s.given([Event.Opened { id: "a" }])
+/// s.when(Command.Withdraw { id: "a", amount: 1 })
+/// s.rejected(Rejection.Insufficient { balance: 0 })
+/// ```
+pub struct Story<A, S, C, E, R> {
+    pub h: Of<A, S, C, E, R>
+    /// The clock the next command sees.
+    pub now_ms: u64
+    pub actor: str
+    state: str
+    version: u64
+    commands: u64
+    last: Answer
+}
+
+pub fn story<A: Aggregate<S, C, E, R> + Subscribers<C, E> + std.Clone, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>) -> Story<A, S, C, E, R> {
+    Story { h: Of { it: h.it.clone() }, now_ms: 1_000_000, actor: "", state: std.json.encode<S>(Aggregate.initial(h.it)), version: 0, commands: 0, last: Answer.empty() }
+}
+
+priv fn Story.ctx<A: Aggregate<S, C, E, R>, S, C, E, R>(s: Story<A, S, C, E, R>, id: str) -> Ctx {
+    Ctx { stream: "${Aggregate.kind(s.h.it)}/$id", id: id.clone(), version: s.version, now_ms: s.now_ms, command_id: "c${s.commands}", actor: s.actor.clone() }
+}
+
+/// What has happened so far. Checked against the rules, like everything.
+pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, events: Vec<E>) needs { std.test.Asserts } {
+    let before = std.json.decode<S>(s.state) ?? { assert false; return }
+    let out = Answer.empty()
+    advance(s.h, before, events, s.ctx("story"), mut out)
+    assert out.fault == .None
+    s.state = out.text.clone()
+    s.version += events.len()
+}
+
+pub fn Story.when<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, c: C) needs { std.test.Asserts } {
+    s.commands += 1
+    let kind = Aggregate.kind(s.h.it)
+    let ctx = s.ctx(Aggregate.key_of(s.h.it, c))
+    s.last = ask_one(s.h, .Decide { kind: move kind, state: .Some(s.state.clone()), command: std.json.encode<C>(c), ctx: move ctx })
+    assert s.last.fault == .None
+    s.state = s.last.text.clone()
+    s.version += s.last.events.len()
+}
+
+pub fn Story.then<A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(s: Story<A, S, C, E, R>, events: Vec<E>) needs { std.test.Asserts } {
+    let want: Vec<str> = []
+    for e in events { want.push(std.json.encode<E>(e)) }
+    assert s.last.rejected == .None
+    assert s.last.events == want
+}
+
+pub fn Story.rejected<A: Aggregate<S, C, E, R>, S, C, E, R: std.Json>(s: Story<A, S, C, E, R>, why: R) needs { std.test.Asserts } {
+    assert s.last.rejected == .Some(std.json.encode<R>(why))
+}
+
+pub fn Story.holds<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(s: Story<A, S, C, E, R>, state: S) needs { std.test.Asserts } { assert s.state == std.json.encode<S>(state) }
+
+/// What `explore` found.
+@derive(Eq, Show)
+pub struct Explored {
+    pub states: u64
+    /// False if it stopped at the limit, so a longer path could still break a rule.
+    pub complete: bool
+    /// The broken rule and the shortest list of commands that breaks it.
+    pub broken: Option<str>
+    pub path: Vec<str>
+    /// Names of the event and rejection variants that came up at least once.
+    pub seen: Vec<str>
+}
+
+/// Tries every command in every state it can lead to, shortest paths first, against the aggregate's
+/// `invariant` and `transition`. `within` must keep the states finite, such as `balance < 10`.
+///
+/// Time stands still, and `ctx.version` is the length of the path: a `decide` that looks at them is
+/// not fully explored.
+pub fn explore<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, commands: Vec<C>, limit: u64, within: S -> bool) -> Explored {
+    let kind = Aggregate.kind(h.it)
+    let first = std.json.encode<S>(Aggregate.initial(h.it))
+    let found: Set<str> = Set.new()
+    let _ = found.insert(first.clone())
+    let queue: Vec<(str, Vec<str>)> = [(move first, [])]
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let state = queue[at].0.clone()
+        let path = queue[at].1.clone()
+        at += 1
+        for c in commands {
+            let command = std.json.encode<C>(c)
+            let id = Aggregate.key_of(h.it, c)
+            let ctx = Ctx { stream: "$kind/$id", id: move id, version: path.len(), now_ms: 0, command_id: "explore", actor: "" }
+            let a = ask_one(h, .Decide { kind: kind.clone(), state: .Some(state.clone()), command: command.clone(), ctx: move ctx })
+            let next = path.clone()
+            next.push(move command)
+            if a.fault is .Some(why) { return Explored { states: found.len(), complete: false, broken: .Some(why.clone()), path: move next, seen: move seen } }
+            if a.rejected is .Some(json) { note_variant(mut seen, json); continue }
+            for e in a.events { note_variant(mut seen, e) }
+            if a.events.len() == 0 || found.contains(a.text) { continue }
+            let s = std.json.decode<S>(a.text) ?? continue
+            if !within(s) { continue }
+            let _ = found.insert(a.text.clone())
+            if found.len() > limit { return Explored { states: found.len(), complete: false, broken: .None, path: [], seen: move seen } }
+            queue.push((a.text.clone(), move next))
+        }
+    }
+    Explored { states: found.len(), complete: true, broken: .None, path: [], seen: move seen }
+}
+
+/// The variant's name: `"Name"`, or the one key of `{"Name": ..}`.
+priv fn note_variant(mut seen: Vec<str>, json: str) {
+    let parts = json.split("\"")
+    if parts.len() < 2 { return }
+    if !seen.contains(parts[1]) { seen.push(parts[1].clone()) }
+}
+
+/// The latest state of everything, for a `Relation`.
+pub struct World {
+    states: Vec<(str, str)>
+    /// Nothing waits to be handled, so whatever policies do is done.
+    pub settled: bool
+}
+
+/// Every instance of an aggregate, by id.
+pub fn World.all<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(w: World, h: Of<A, S, C, E, R>) -> Vec<(str, S)> {
+    let prefix = "${Aggregate.kind(h.it)}/"
+    let out: Vec<(str, S)> = []
+    for x in w.states {
+        if !x.0.starts_with(prefix) { continue }
+        let s = std.json.decode<S>(x.1) ?? continue
+        out.push((id_of(x.0), move s))
+    }
+    out
+}
+
+/// A rule about several aggregates, which no single `decide` can keep. Often it holds only once
+/// everything is `settled`.
+pub trait Relation {
+    /// How it is broken, if it is.
+    fn broken(r: Self, w: World) -> Option<str>;
+}
+
+priv struct Dice { x: u64 }
+
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    // Small multiplier, so that nothing overflows.
+    d.x = (d.x * 48271 + 11) % 2147483647
+    d.x / 7 % sides
+}
+
+/// Sends `commands` (aggregate, JSON) in random order while workers run, die after acting and before
+/// acknowledging, and lose their leases. Checks `r` after every step and once more when all is
+/// settled, and says how it was broken. `seed` picks the order. Give each run a store of its own:
+///
+/// ```
+/// for seed in 0..50 { provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+///     assert hemo.simulate(m, r, commands, seed) { ms => std.sys.Clock.Test.advance(std.time.millis(ms)) }? == .None
+/// } }
+/// ```
+pub fn simulate<M: Model, X: Relation>(m: M, r: X, commands: Vec<(str, str)>, seed: u64, advance: i64 -> ()) -> Option<str> needs { EventStore } fails { StoreError } {
+    let dice = Dice { x: seed * 7919 + 17 }
+    let o = WorkOptions { batch: 1 + dice.roll(3), lease_ms: 1000 }
+    let _ = install(m)?
+    let all = answer(m, .About).about
+    let left: Vec<u64> = []
+    for i in 0..commands.len() { left.push(i) }
+    while left.len() > 0 || work_left(all)? {
+        let x = dice.roll(10)
+        if left.len() > 0 && x < 4 {
+            let i = left.remove(dice.roll(left.len())) ?? 0
+            let _ = send_json(m, commands[i].0, "command-$i", commands[i].1)
+        } else if x < 9 {
+            let a = all[dice.roll(all.len())]
+            if a.consumers.len() > 0 {
+                let c = a.consumers[dice.roll(a.consumers.len())]
+                if x < 6 { let _ = turn_one(m, a.kind, c, o)? } else { die(m, a.kind, c, o)? }
+            }
+            if !a.feed { let _ = send_due(m, a.kind, o)? }
+        } else {
+            advance(dice.roll(1500).to_i64())
+        }
+        if Relation.broken(r, world(all, false)?) is .Some(why) { return .Some("seed $seed: $why") }
+    }
+    match Relation.broken(r, world(all, true)?) { .Some(why) => .Some("seed $seed, settled: $why"), .None => .None }
+}
+
+/// Taps are the program's own business, so what they wait for does not count.
+priv fn work_left(all: Vec<About>) -> bool needs { EventStore } fails { StoreError } {
+    let taps: Vec<str> = []
+    for a in all { for c in a.consumers { if c.role == .Tap { taps.push(c.name.clone()) } } }
+    for lag in EventStore.status()? { if lag.waiting > 0 && !taps.contains(lag.name) { return true } }
+    false
+}
+
+/// A worker that does the work and is gone before it says so.
+priv fn die<M: Model>(m: M, kind: str, c: Consumer, o: WorkOptions) needs { EventStore } fails { StoreError } {
+    if c.role == .Tap { return }
+    let .Some(b) = EventStore.claim(c.name, claim_options(o, c.retry))? else { return }
+    if c.role == .Policy { for d in b.items { let _ = react(m, kind, c.name, d) } }
+}
+
+priv fn world(all: Vec<About>, settled: bool) -> World needs { EventStore } fails { StoreError } {
+    let w = World { states: [], settled }
+    for a in all {
+        let after = ""
+        while EventStore.next_stream(a.kind, after)? is .Some(at) {
+            w.states.push((at.stream.clone(), EventStore.load([at.stream.clone()], "")?.instances[0].state.clone() ?? ""))
+            after = at.stream.clone()
+        }
+    }
+    w
+}

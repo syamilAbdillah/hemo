@@ -1,0 +1,342 @@
+/// Procedures that take several steps and can be undone.
+///
+/// A saga is a function that runs again from the top every time something happens to it. What a step
+/// answered is kept, so a step that is done answers from memory. Between two steps the function must
+/// therefore do the same thing every time: no clock, no randomness, no reading of views.
+///
+/// ```
+/// fn checkout(mut f: hemo.Flow, order: Order) -> Result<str, hemo.Halt> needs { hemo.EventStore } {
+///     f.undo("refund", account.ACCOUNT, account.Command.Refund { .. })?
+///     if f.send("pay", account.ACCOUNT, account.Command.Withdraw { .. })? is .Err(_) { return .Err(hemo.give_up("no money")) }
+///     ...
+/// }
+/// ```
+namespace hemo
+
+/// One thing that happened to a saga, in order. `name` says which step, signal or timer.
+@derive(Eq, Show, std.Json)
+pub struct Logged { pub name: str, pub value: str }
+
+@derive(Eq, Show, std.Json)
+pub enum SagaPhase { None, Running, Undoing, Done, Failed }
+
+@derive(Eq, Show, std.Json)
+pub struct SagaState {
+    pub phase: SagaPhase
+    pub input: str
+    pub log: Vec<Logged>
+    /// How many undos are registered and still to run, while undoing.
+    pub undos: u64
+    /// The output, or why it failed.
+    pub result: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SagaCommand {
+    Start { id: str, input: str }
+    /// A step's answer, a signal or a timer. The first one under a name counts.
+    Log { id: str, entry: Logged }
+    /// The same, for a saga that has to run because of it.
+    Wake { id: str, entry: Logged }
+    Finish { id: str, output: str }
+    GiveUp { id: str, why: str, undos: u64 }
+    /// Undo number `left + 1` ran.
+    Undone { id: str, left: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SagaEvent {
+    Started { input: str }
+    Logged { entry: Logged, wakes: bool }
+    Finished { output: str }
+    GaveUp { why: str, undos: u64 }
+    Undone { left: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SagaRejection {
+    /// Already started with another input.
+    InUse
+    NotRunning
+}
+
+/// The aggregate that keeps a saga's progress.
+pub struct Saga { pub name: str }
+
+/// List it in the model: `p.aggregate(hemo.saga("checkout"))`.
+pub fn saga(name: str) -> Of<Saga, SagaState, SagaCommand, SagaEvent, SagaRejection> { Of { it: Saga { name: name.clone() } } }
+
+impl Aggregate<SagaState, SagaCommand, SagaEvent, SagaRejection> for Saga {
+    fn kind(a: Self) -> str { a.name.clone() }
+    fn initial(_a: Self) -> SagaState { SagaState { phase: .None, input: "", log: [], undos: 0, result: "" } }
+    fn key_of(_a: Self, c: SagaCommand) -> str {
+        match c {
+            .Start { id, .. } | .Log { id, .. } | .Wake { id, .. } | .Finish { id, .. } | .GiveUp { id, .. } | .Undone { id, .. } => id.clone(),
+        }
+    }
+    fn decide(_a: Self, s: SagaState, c: SagaCommand, _ctx: Ctx) -> Result<Vec<SagaEvent>, SagaRejection> {
+        match c {
+            .Start { input, .. } => if s.phase == .None { .Ok([SagaEvent.Started { input: input.clone() }]) } else if s.input == input { .Ok([]) } else { .Err(.InUse) },
+            .Log { entry, .. } => log_once(s, entry, false),
+            .Wake { entry, .. } => log_once(s, entry, true),
+            .Finish { output, .. } => if s.phase == .Running { .Ok([SagaEvent.Finished { output: output.clone() }]) } else { .Err(.NotRunning) },
+            .GiveUp { why, undos, .. } => if s.phase == .Running { .Ok([SagaEvent.GaveUp { why: why.clone(), undos }]) } else { .Err(.NotRunning) },
+            .Undone { left, .. } => if s.phase == .Undoing && left < s.undos { .Ok([SagaEvent.Undone { left }]) } else { .Ok([]) },
+        }
+    }
+    fn evolve(_a: Self, s: SagaState, e: SagaEvent, _m: Meta) -> SagaState {
+        match e {
+            .Started(input) => SagaState { phase: .Running, input: input.clone(), log: [], undos: 0, result: "" },
+            .Logged { entry, .. } => {
+                let log = s.log.clone()
+                log.push(entry.clone())
+                SagaState { log: move log, ..s.clone() }
+            }
+            .Finished(output) => SagaState { phase: .Done, result: output.clone(), ..s.clone() },
+            .GaveUp { why, undos } => SagaState { phase: if undos == 0 { .Failed } else { .Undoing }, undos, result: why.clone(), ..s.clone() },
+            .Undone(left) => SagaState { phase: if left == 0 { .Failed } else { .Undoing }, undos: left, ..s.clone() },
+        }
+    }
+}
+
+priv fn log_once(s: SagaState, entry: Logged, wakes: bool) -> Result<Vec<SagaEvent>, SagaRejection> {
+    if s.phase == .None { return .Err(.NotRunning) }
+    if find_logged(s.log, entry.name) is .Some(_) { return .Ok([]) }
+    if s.phase != .Running { return if wakes { .Err(.NotRunning) } else { .Ok([]) } }
+    .Ok([SagaEvent.Logged { entry: entry.clone(), wakes }])
+}
+
+priv fn find_logged(log: Vec<Logged>, name: str) -> Option<u64> {
+    for i in 0..log.len() { if log[i].name == name { return .Some(i) } }
+    .None
+}
+
+impl Subscribers<SagaCommand, SagaEvent> for Saga {
+    fn wire(a: Self, mut w: Wire<SagaCommand, SagaEvent>) {
+        w.tap_if(a.name) { e, _m => e is .Started(_) | .GaveUp { .. } | .Logged { wakes: true, .. } }
+    }
+}
+
+/// Why a saga's function stopped before the end. Pass it on with `?`.
+pub enum Halt {
+    /// For a signal or a timer.
+    Waiting
+    /// Something outside failed. The whole function runs again later.
+    Retry(str)
+    /// Undo what was registered, last first, and end as failed.
+    GiveUp(str)
+    /// Only while undoing: nothing after this point matters.
+    Stop
+}
+
+/// Ends a saga: `return .Err(hemo.give_up("no money"))`.
+pub fn give_up(why: str) -> Halt { .GiveUp(why.clone()) }
+
+/// What a saga's function works with. Every step has a name of its own, which must stay the same as
+/// long as a saga is running.
+pub struct Flow {
+    pub name: str
+    pub id: str
+    priv root: str
+    priv log: Vec<Logged>
+    priv used: Vec<str>
+    /// Undos registered so far in this run.
+    priv undos: u64
+    /// While undoing: the number of the undo to run now.
+    priv undoing: Option<u64>
+    priv ran: bool
+}
+
+priv fn Flow.actor(f: Flow) -> str { "saga:${f.name}/${f.id}" }
+
+/// Names a step, and answers from the log if it is done.
+priv fn Flow.enter(mut f: Flow, step: str) -> Result<Option<str>, Halt> {
+    if f.used.contains(step) { return .Err(.Retry("two steps are called $step")) }
+    f.used.push(step.clone())
+    match find_logged(f.log, step) {
+        .Some(i) => .Ok(.Some(f.log[i].value.clone())),
+        .None => if f.undoing is .Some(_) { .Err(.Stop) } else { .Ok(.None) },
+    }
+}
+
+priv fn Flow.keep(mut f: Flow, step: str, value: str) -> Result<(), Halt> needs { EventStore } {
+    let entry = Logged { name: step.clone(), value: value.clone() }
+    match saga_send(f.name, f.root, f.actor(), "log:${f.id}:$step", SagaCommand.Log { id: f.id.clone(), entry: entry.clone() }) {
+        .Err(why) => .Err(.Retry(why.clone())),
+        .Ok(_) => { f.log.push(move entry); .Ok(()) }
+    }
+}
+
+/// Runs an effect outside the model, and keeps its answer. It can run more than once if the process
+/// dies before the answer is kept: pass on `f.key("..")` as the idempotency key. An error is retried.
+pub fn Flow.step<T: std.Json>(mut f: Flow, step: str, run: () -> Result<T, str>) -> Result<T, Halt> needs { EventStore } {
+    if f.enter(step)? is .Some(json) { return recall<T>(step, json) }
+    match move run() {
+        .Err(why) => .Err(.Retry("$step: $why")),
+        .Ok(v) => {
+            f.keep(step, std.json.encode<T>(v))?
+            .Ok(move v)
+        }
+    }
+}
+
+pub fn Flow.key(f: Flow, step: str) -> str { "${f.name}/${f.id}/$step" }
+
+priv fn recall<T: std.Json>(step: str, json: str) -> Result<T, Halt> {
+    match move (try std.json.decode<T>(json)) { .Ok(v) => .Ok(move v), .Err(_) => .Err(.Retry("the kept answer of $step does not decode")) }
+}
+
+/// Sends a command, exactly once. The inner result is the domain's answer, which is final.
+pub fn Flow.send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<Result<(), R>, Halt> needs { EventStore } {
+    if f.enter(step)? is .Some(json) {
+        if json == "null" { return .Ok(.Ok(())) }
+        return .Ok(.Err(recall<R>(step, json)?))
+    }
+    match move hemo.send(h, f.key(step), c, SendOptions { final: true, actor: f.actor(), root: f.root.clone() }) {
+        .Ok(_) => { f.keep(step, "null")?; .Ok(.Ok(())) }
+        .Err(.Rejected(why)) => {
+            let json = std.json.encode<R>(why)
+            f.keep(step, json)?
+            .Ok(.Err(recall<R>(step, json)?))
+        }
+        .Err(e) => .Err(.Retry("$step: ${send_failure<R>(e)}")),
+    }
+}
+
+/// Registers a command to send if the saga gives up later. Undos run in reverse order. Register it
+/// after the step it undoes. If the command is rejected, the saga is stuck until someone fixes the
+/// cause and calls `revive`.
+pub fn Flow.undo<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<(), Halt> needs { EventStore } {
+    if !f.undo_now(step)? { return .Ok(()) }
+    match move hemo.send(h, f.key(step), c, SendOptions { final: false, actor: f.actor(), root: f.root.clone() }) {
+        .Ok(_) => { f.ran = true; .Err(.Stop) }
+        .Err(e) => .Err(.Retry("$step: ${send_failure<R>(e)}")),
+    }
+}
+
+/// Like `undo`, for an effect outside the model. It can run more than once.
+pub fn Flow.undo_step(mut f: Flow, step: str, run: () -> Result<(), str>) -> Result<(), Halt> {
+    if !f.undo_now(step)? { return .Ok(()) }
+    match run() {
+        .Ok(_) => { f.ran = true; .Err(.Stop) }
+        .Err(why) => .Err(.Retry("$step: $why")),
+    }
+}
+
+priv fn Flow.undo_now(mut f: Flow, step: str) -> Result<bool, Halt> {
+    if f.used.contains(step) { return .Err(.Retry("two steps are called $step")) }
+    f.used.push(step.clone())
+    f.undos += 1
+    .Ok(f.undoing is .Some(n) && n == f.undos)
+}
+
+/// Goes on no sooner than `ms` from the first time it gets here.
+pub fn Flow.sleep(mut f: Flow, step: str, ms: u64) -> Result<(), Halt> needs { EventStore } {
+    let _ = f.timer(step, ms)?
+    if find_logged(f.log, "woke:$step") is .Some(_) { .Ok(()) } else { f.pause() }
+}
+
+priv fn Flow.pause<T>(f: Flow) -> Result<T, Halt> { .Err(if f.undoing is .Some(_) { .Stop } else { .Waiting }) }
+
+/// Arms a timer that logs `woke:STEP`. Its moment is kept, so arming it again changes nothing.
+priv fn Flow.timer(mut f: Flow, step: str, ms: u64) -> Result<(), Halt> needs { EventStore } {
+    let kept = f.enter("due:$step")?
+    let due: u64 = 0
+    match kept {
+        .Some(json) => { due = recall<u64>(step, json)? }
+        .None => {
+            due = match move (try EventStore.load([f.name.clone()], "")) { .Ok(l) => l.now_ms + ms, .Err(why) => return .Err(.Retry(std.text.show(why))) }
+            f.keep("due:$step", "$due")?
+        }
+    }
+    if f.undoing is .Some(_) || find_logged(f.log, "woke:$step") is .Some(_) { return .Ok(()) }
+    let command = std.json.encode<SagaCommand>(SagaCommand.Wake { id: f.id.clone(), entry: Logged { name: "woke:$step", value: "null" } })
+    match (try EventStore.schedule(f.name, "${f.id}:$step", command, due, f.root)) { .Ok(_) => .Ok(()), .Err(why) => .Err(.Retry(std.text.show(why))) }
+}
+
+/// Waits for `hemo.signal` with this name, and answers with its value.
+pub fn Flow.signal<T: std.Json>(mut f: Flow, name: str) -> Result<T, Halt> {
+    match find_logged(f.log, "signal:$name") { .Some(i) => recall<T>(name, f.log[i].value), .None => f.pause() }
+}
+
+/// Like `signal`, or `None` if it has not come within `ms`. Whichever came first counts for good.
+pub fn Flow.signal_within<T: std.Json>(mut f: Flow, name: str, ms: u64) -> Result<Option<T>, Halt> needs { EventStore } {
+    f.timer("$name-timeout", ms)?
+    let came = find_logged(f.log, "signal:$name")
+    let late = find_logged(f.log, "woke:$name-timeout")
+    if came is .Some(i) && (late ?? i) >= i { return .Ok(.Some(recall<T>(name, f.log[i].value)?)) }
+    if late is .Some(_) { .Ok(.None) } else { f.pause() }
+}
+
+/// Sends to a saga known only by name. Its events reach its own consumer, as `Saga` wires it.
+priv fn saga_send(name: str, root: str, actor: str, command_id: str, c: SagaCommand) -> Result<Receipt, str> needs { EventStore } {
+    match move hemo.send(saga(name), command_id, c, SendOptions { final: false, actor: actor.clone(), root: root.clone() }) {
+        .Ok(r) => .Ok(move r),
+        .Err(e) => .Err(send_failure<SagaRejection>(e)),
+    }
+}
+
+/// Starts a saga. Starting it again with the same input does nothing.
+pub fn start<I: std.Json>(name: str, id: str, input: I) -> Result<(), str> needs { EventStore } {
+    match saga_send(name, "", "", "start:$id", SagaCommand.Start { id: id.clone(), input: std.json.encode<I>(input) }) { .Ok(_) => .Ok(()), .Err(why) => .Err(why.clone()) }
+}
+
+/// Tells a saga something. The first signal under a name counts, also if it comes before the saga
+/// waits for it.
+pub fn signal<T: std.Json>(saga_name: str, id: str, name: str, value: T) -> Result<(), str> needs { EventStore } {
+    let entry = Logged { name: "signal:$name", value: std.json.encode<T>(value) }
+    match saga_send(saga_name, "", "", "signal:$id:$name", SagaCommand.Wake { id: id.clone(), entry: move entry }) { .Ok(_) => .Ok(()), .Err(why) => .Err(why.clone()) }
+}
+
+pub enum SagaStatus<O> { NotStarted, Running, Undoing(str), Done(O), Failed(str) }
+
+pub fn saga_status<O: std.Json>(name: str, id: str) -> SagaStatus<O> needs { EventStore } fails { StoreError } {
+    let now = hemo.state(saga(name), id)?
+    let s = now.state
+    match s.phase {
+        .None => .NotStarted,
+        .Running => .Running,
+        .Undoing => .Undoing(s.result.clone()),
+        .Failed => .Failed(s.result.clone()),
+        .Done => .Done(std.json.decode<O>(s.result) ?? fail StoreError.Corrupt("$name/$id")),
+    }
+}
+
+/// Runs every saga of this name that has something to do, one at a time. False if none had. Call it
+/// next to `turn`, which looks after their timers. A saga that keeps failing is parked, like any tap.
+pub fn run_saga<I: std.Json, O: std.Json>(name: str, o: WorkOptions, body: (mut Flow, I) -> Result<O, Halt>) -> bool needs { EventStore } fails { StoreError } {
+    each("saga", name, o) { _key, d => advance_saga<I, O>(name, d, body) }?
+}
+
+priv fn advance_saga<I: std.Json, O: std.Json>(name: str, d: Delivery, body: (mut Flow, I) -> Result<O, Halt>) -> Result<(), str> needs { EventStore } {
+    let id = d.meta.id()
+    while true {
+        let s = match move (try hemo.state(saga(name), id)) { .Ok(x) => x.state.clone(), .Err(why) => return .Err(std.text.show(why)) }
+        if s.phase == .Done || s.phase == .Failed || s.phase == .None { return .Ok(()) }
+        let input = match move (try std.json.decode<I>(s.input)) { .Ok(i) => i, .Err(_) => return .Err("the input does not decode") }
+        let undoing: Option<u64> = if s.phase == .Undoing { .Some(s.undos) } else { .None }
+        let f = Flow { name: name.clone(), id: id.clone(), root: d.meta.root.clone(), log: s.log.clone(), used: [], undos: 0, undoing, ran: false }
+        let out = body(mut f, input)
+        let actor = f.actor()
+        if undoing is .Some(n) {
+            if !f.ran {
+                if out is .Err(.Retry(why)) { return .Err(why.clone()) }
+                return .Err("undo $n is not where it was: the saga's function does not do the same thing every time")
+            }
+            if saga_send(name, d.meta.root, actor, "undone:$id:$n", SagaCommand.Undone { id: id.clone(), left: n - 1 }) is .Err(why) { return .Err(why.clone()) }
+            continue
+        }
+        match out {
+            .Err(.Waiting) => return .Ok(()),
+            .Err(.Retry(why)) => return .Err(why.clone()),
+            .Err(.Stop) => return .Err("the saga's function returned Stop"),
+            .Err(.GiveUp(why)) => {
+                if saga_send(name, d.meta.root, actor, "end:$id", SagaCommand.GiveUp { id: id.clone(), why: why.clone(), undos: f.undos }) is .Err(e) { return .Err(e.clone()) }
+            }
+            .Ok(v) => {
+                if saga_send(name, d.meta.root, actor, "end:$id", SagaCommand.Finish { id: id.clone(), output: std.json.encode<O>(v) }) is .Err(e) { return .Err(e.clone()) }
+            }
+        }
+    }
+    .Ok(())
+}

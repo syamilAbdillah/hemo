@@ -1,0 +1,43 @@
+/// Append-only logs for things that need no decision: page views, sensor readings, chat messages.
+/// The same guarantees as any aggregate, with the same policies, views and taps on top.
+namespace hemo
+
+/// A log of `T`s, one per id. Implement `Logs` for the consumers.
+///
+/// ```
+/// pub const CHAT: hemo.Of<hemo.Log<Chat>, hemo.LogState, hemo.Append<Message>, Message, hemo.NoRejection> = ..
+/// ```
+@derive(Copy)
+pub struct Log<L> { pub it: L }
+
+pub trait Logs<T> {
+    /// Stream prefix, like `Aggregate.kind`.
+    fn name(l: Self) -> str;
+    fn wire(l: Self, mut w: Wire<Append<T>, T>);
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Append<T> { pub id: str, pub items: Vec<T> }
+
+/// How many items there have been.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LogState { pub count: u64 }
+
+/// Appending is never refused.
+@derive(Copy, Eq, Show, std.Json)
+pub enum NoRejection { None }
+
+impl<L: Logs<T>, T: std.Json> Aggregate<LogState, Append<T>, T, NoRejection> for Log<L> {
+    fn kind(a: Self) -> str { Logs.name(a.it) }
+    fn initial(_a: Self) -> LogState { LogState { count: 0 } }
+    fn key_of(_a: Self, c: Append<T>) -> str { c.id.clone() }
+    fn decide(_a: Self, _s: LogState, c: Append<T>, _ctx: Ctx) -> Result<Vec<T>, NoRejection> {
+        // A copy by way of the codec: `T` has no other.
+        let out: Vec<T> = []
+        for x in c.items { if (try std.json.decode<T>(std.json.encode<T>(x))) is .Ok(y) { out.push(y) } }
+        .Ok(out)
+    }
+    fn evolve(_a: Self, s: LogState, _e: T, _m: Meta) -> LogState { LogState { count: s.count + 1 } }
+}
+
+impl<L: Logs<T>, T: std.Json> Subscribers<Append<T>, T> for Log<L> { fn wire(a: Self, mut w: Wire<Append<T>, T>) { Logs.wire(a.it, mut w) } }

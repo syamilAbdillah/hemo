@@ -1,0 +1,257 @@
+namespace account
+
+const O: hemo.WorkOptions = hemo.WorkOptions { batch: 100, lease_ms: 1000 }
+
+priv fn dep(n: u64) -> Command { Command.Deposit { id: "a", amount: n } }
+priv fn wd(n: u64) -> Command { Command.Withdraw { id: "a", amount: n } }
+priv fn claiming() -> hemo.ClaimOptions { hemo.ClaimOptions { limit: 100, lease_ms: 1000 } }
+
+priv fn send(command_id: str, c: Command) -> Result<hemo.Receipt, hemo.SendError<Rejection>> needs { hemo.EventStore } { hemo.send(ACCOUNT, command_id, c) }
+
+priv fn seed() needs { hemo.EventStore } fails { hemo.StoreError } {
+    let _ = hemo.install(Accounts {})?
+    let _ = send("c1", Command.Open { id: "a" })
+    let _ = send("c2", dep(100))
+    let _ = send("c3", wd(30))
+}
+
+priv fn drain() needs { hemo.EventStore } fails { hemo.StoreError } { hemo.drain(Accounts {}, O)? }
+
+priv fn balance(id: str) -> State needs { hemo.EventStore } fails { hemo.StoreError } { hemo.state(ACCOUNT, id)?.state }
+
+test "a retried command is decided once" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        let _ = hemo.install(Accounts {})?
+        assert send("c1", Command.Open { id: "a" }) is .Ok(_)
+        let first = send("c2", dep(100))
+        let again = send("c2", dep(100))
+        assert first is .Ok(r) && r.version() == 2
+        assert again is .Ok(r) && r.version() == 2
+        assert send("c2", dep(999)) is .Err(.CommandIdReused)
+        assert send("c3", wd(101)) is .Err(.Rejected(.Insufficient { balance: 100 }))
+        assert send("c4", wd(100)) is .Ok(r) && r.version() == 3
+        // Answers with the balance, the first one also when repeated.
+        assert hemo.call(ACCOUNT, "c5", dep(7)) is .Ok(x) && x.0 == 7
+        assert send("c6", dep(1)) is .Ok(_)
+        assert hemo.call(ACCOUNT, "c5", dep(7)) is .Ok(x) && x.0 == 7
+    }
+}
+
+test "views catch up, across accounts too, and answer queries" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("b1", Command.Open { id: "b" })
+        let .Ok(r) = send("b2", Command.Deposit { id: "b", amount: 5 }) else { assert false; return }
+        assert !hemo.caught_up(r, ["summaries"])?
+        assert !hemo.wait_for(r, ["summaries"], 100)?
+        drain()?
+        assert hemo.read_after(Summaries {}, "b", r, 100)? is .Some(x) && x.state.total_in == 5
+        assert hemo.read(Summaries {}, "a")? is .Some(x) && x.state == Summary { total_in: 100, total_out: 30, movements: 2 }
+        assert hemo.read(Totals {}, "all")? is .Some(x) && x.state == Summary { total_in: 105, total_out: 30, movements: 3 }
+        assert hemo.read(Summaries {}, "nobody")? is .None
+        let page: hemo.Page<Summary> = hemo.list(Summaries {}, hemo.ListOptions { limit: 1 })?
+        assert page.rows.len() == 1 && page.next == .Some("a")
+        assert hemo.ask_query(BusyQuery {}, Summaries {}, Busy { at_least: 2 })? == BusyAccounts { ids: ["a"], net: 70 }
+        // A watcher sees the state now, then the next change, then nothing more.
+        let .Some(now) = hemo.next_state(Summaries {}, "a", 0, 0)? else { assert false; return }
+        assert hemo.next_state(Summaries {}, "a", now.revision, 100)? is .None
+        let _ = send("c4", wd(1))
+        drain()?
+        assert hemo.next_state(Summaries {}, "a", now.revision, 100)? is .Some(x) && x.state.movements == 3
+        assert hemo.events(ACCOUNT, "a", 1)?.len() == 3 && hemo.next_events(ACCOUNT, "a", 4, 10, 100)?.len() == 0
+    }
+}
+
+test "a view's own events feed another view" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("m1", dep(2500))
+        let _ = send("m2", dep(300))
+        let _ = send("m3", dep(200))
+        drain()?
+        assert hemo.read(Milestones {}, "a")? is .Some(x) && x.state == 3
+        // Two, not one per event: 2600 and 3100.
+        assert hemo.EventStore.history("milestones/a", 0, 100, 100)?.len() == 2
+        // Folding it again must not emit them again.
+        assert hemo.rewrite(Accounts {}, "account", .All, NoSmallChange {})? == 1
+        drain()?
+        assert hemo.EventStore.history("milestones/a", 0, 100, 100)?.len() == 2
+        assert hemo.read(Inflow {}, "a")? is .Some(x) && x.state == 2800
+    }
+}
+
+/// Removes the deposit of 300.
+@derive(Copy)
+priv struct NoSmallChange {}
+
+impl hemo.Rewrite<Event> for NoSmallChange {
+    fn rewrite(_r: Self, e: Event, _m: hemo.Meta) -> Option<Event> {
+        match e { .Deposited(n) => if n == 300 { .None } else { .Some(Event.Deposited { amount: n }) }, _ => (try std.json.decode<Event>(std.json.encode<Event>(e))).ok() }
+    }
+}
+
+test "a dead worker's events are delivered again, and its late ack is refused" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let .Some(dead) = hemo.EventStore.claim(AUDIT, claiming())? else { assert false; return }
+        assert hemo.EventStore.claim(AUDIT, claiming())? is .None
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let .Some(next) = hemo.EventStore.claim(AUDIT, claiming())? else { assert false; return }
+        assert next.items == dead.items
+        assert (try hemo.EventStore.ack(dead, 0, 3, .None, 0, .None)) is .Err(.Conflict)
+        hemo.EventStore.ack(next, 0, 3, .None, 0, .None)?
+        assert hemo.EventStore.claim(AUDIT, claiming())? is .None
+    }
+}
+
+test "a failing handler is retried, parked, and loses nothing" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("b1", Command.Open { id: "b" })
+        let calls: u64 = 0
+        for _ in 0..50 {
+            while hemo.consume(AUDIT, O, { key, _d => { if key == "account/a" { calls += 1; .Err("down") } else { .Ok(()) } } })? {}
+            std.sys.Clock.Test.advance(std.time.seconds(600))
+        }
+        assert calls == O.retry.claims
+        assert hemo.EventStore.revive(AUDIT, "account/a")?
+        let sizes: Vec<u64> = []
+        while hemo.consume_batch(AUDIT, O, { key, all => { assert key == "account/a"; sizes.push(all.len()); .Ok(()) } })? {}
+        assert sizes == [3]
+    }
+}
+
+test "a transfer arrives, and comes back when the other account refuses it" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("b1", Command.Open { id: "b" })
+        assert send("t1", Command.Transfer { id: "a", to: "b", amount: 50 }) is .Ok(_)
+        assert send("t2", Command.Transfer { id: "a", to: "nobody", amount: 20 }) is .Ok(_)
+        assert balance("a")?.balance == 0
+        drain()?
+        assert balance("a")?.balance == 20
+        assert balance("b")?.balance == 50
+        // What followed from the transfer still says which command it was, and who acted.
+        let got = hemo.events(ACCOUNT, "b")?
+        assert got[1].meta.root == "t1" && got[1].meta.actor == "policy:transfers"
+    }
+}
+
+test "a refund is not followed by the refused transfer when the event is delivered again" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("t1", Command.Transfer { id: "a", to: "b", amount: 50 })
+        // A worker that dies after acting on the event and before acknowledging it.
+        let .Some(dead) = hemo.EventStore.claim("transfers", claiming())? else { assert false; return }
+        assert hemo.react(Accounts {}, "account", "transfers", dead.items[0]) is .Ok(_)
+        assert balance("a")?.balance == 70
+        // By the time of the second delivery the receiver would accept the money.
+        let _ = send("b1", Command.Open { id: "b" })
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        drain()?
+        assert balance("a")?.balance == 70
+        assert balance("b")?.balance == 0
+    }
+}
+
+test "only an account that never got money closes after a day" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("b1", Command.Open { id: "b" })
+        drain()?
+        std.sys.Clock.Test.advance(std.time.seconds(86_399))
+        drain()?
+        assert balance("b")?.status is .Open
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        drain()?
+        assert balance("b")?.status is .Closed
+        assert balance("a")?.status is .Open
+    }
+}
+
+test "a scheduled command is sent once, even if its worker dies after sending" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let at = hemo.EventStore.load(["none"], "")?.now_ms + 10_000
+        assert hemo.schedule(ACCOUNT, "s1", dep(5), at)?
+        assert !hemo.schedule(ACCOUNT, "s1", dep(5), at)?
+        assert hemo.schedule(ACCOUNT, "s2", dep(1000), at)? && hemo.unschedule(ACCOUNT, "s2")?
+        drain()?
+        assert balance("a")?.balance == 70
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let .Some(dead) = hemo.EventStore.claim_due("account", 1000, 10)? else { assert false; return }
+        assert send(dead.command_id(), dep(5)) is .Ok(_)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        drain()?
+        assert balance("a")?.balance == 75
+        assert (try hemo.EventStore.finish(dead)) is .Err(.Conflict)
+    }
+}
+
+priv fn mv(id: str, to: str, amount: u64) -> Result<hemo.Receipt, hemo.SendError<Rejection>> needs { hemo.EventStore } {
+    hemo.send_across(Moves {}, ACCOUNT, id, Move { from: "a", to: to.clone(), amount })
+}
+
+test "a move is all or nothing, and decided once" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("b1", Command.Open { id: "b" })
+        assert mv("m1", "b", 50) is .Ok(r) && r.recorded.len() == 2
+        assert mv("m1", "b", 50) is .Ok(_)
+        assert mv("m2", "b", 21) is .Err(.Rejected(.Insufficient { balance: 20 }))
+        assert mv("m3", "nobody", 1) is .Err(.Rejected(.NotOpen))
+        assert mv("m4", "a", 1) is .Err(.Invalid(_))
+        assert balance("a")?.balance == 20
+        assert balance("b")?.balance == 50
+        drain()?
+        assert hemo.read(Totals {}, "all")? is .Some(x) && x.state == Summary { total_in: 150, total_out: 80, movements: 4 }
+    }
+}
+
+test "imported history fills views and wakes no policy" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        let _ = hemo.install(Accounts {})?
+        let old: Vec<(u64, Event)> = [(5, Event.Opened { id: "z" }), (6, Event.Deposited { amount: 9 }), (7, Event.Sent { from: "z", to: "y", amount: 4 })]
+        assert hemo.import_history(ACCOUNT, "z", "i1", 0, old) is .Ok(r) && r.version() == 3
+        assert hemo.import_history(ACCOUNT, "z", "i1", 0, old) is .Ok(r) && r.version() == 3
+        assert hemo.import_history(ACCOUNT, "z", "i2", 0, old) is .Err(.Invalid(_))
+        // Would leave an account that was never open with money.
+        assert hemo.import_history(ACCOUNT, "bad", "i3", 0, [(1, Event.Deposited { amount: 1 })]) is .Err(.Invalid(_))
+        drain()?
+        assert balance("z")?.balance == 5
+        assert hemo.events(ACCOUNT, "z")?[1].meta.at_ms == 6
+        assert hemo.read(Summaries {}, "z")? is .Some(x) && x.state.movements == 2
+    }
+}
+
+test "a story reads like one" {
+    let s = hemo.story(ACCOUNT)
+    s.given([Event.Opened { id: "a" }, Event.Deposited { amount: 10 }])
+    s.when(wd(4))
+    s.then([Event.Withdrew { amount: 4 }])
+    s.when(wd(7))
+    s.rejected(Rejection.Insufficient { balance: 6 })
+    s.holds(State { status: .Open, funded: true, balance: 6 })
+    let ctx = hemo.Ctx { stream: "account/a", id: "a", version: 2, now_ms: 0, command_id: "", actor: "" }
+    assert hemo.predict(ACCOUNT, State { status: .Open, funded: true, balance: 6 }, wd(5), ctx) is .Ok(p) && p.balance == 1
+}
+
+test "history does not change under a policy that is still busy with it" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        seed()?
+        let _ = send("b1", Command.Open { id: "b" })
+        hemo.drain(Accounts {}, O)?
+        let _ = send("t1", Command.Transfer { id: "a", to: "b", amount: 50 })
+        assert (try hemo.rewrite(Accounts {}, "account", .All, Rename { from: "b", to: "c" }, 2)) is .Err(.Invalid(_))
+        assert (try hemo.erase(Accounts {}, "account", "a", 2)) is .Err(.Invalid(_))
+        drain()?
+        assert balance("b")?.balance == 50
+        assert hemo.rewrite(Accounts {}, "account", .All, Rename { from: "b", to: "c" })? == 1
+        drain()?
+        assert hemo.events(ACCOUNT, "a", 3)?[0].event == Event.Sent { from: "a", to: "c", amount: 50 }
+        assert hemo.state(ACCOUNT, "c")?.version == 0
+        while hemo.consume(AUDIT, O, { _k, _d => .Ok(()) })? {}
+        assert hemo.compact(ACCOUNT, Balances {}, "a", 2, { _old => .Ok(()) })?
+        assert balance("a")? == State { status: .Open, funded: true, balance: 20 }
+    }
+}

@@ -1,0 +1,728 @@
+/// The Postgres platform. One transaction per operation; every write checks the version or lease it
+/// read. `ready_at` is when a key or timer may be claimed: the end of its lease, or its next retry.
+///
+/// Needs session-level connections: behind PgBouncer, use session pooling.
+namespace hemo
+
+/// Each entry is one migration. Never edit one that has been released; append.
+priv fn migrations() -> Vec<str> { [SCHEMA_1, SCHEMA_2] }
+
+const SCHEMA_1: str = """
+    CREATE TABLE instances (
+        stream text COLLATE "C" PRIMARY KEY, kind text NOT NULL,
+        version bigint NOT NULL, state_version bigint NOT NULL, state json NOT NULL);
+    CREATE INDEX instances_kind ON instances (kind, stream);
+    CREATE TABLE events (
+        stream text COLLATE "C", seq bigint, command_id text NOT NULL, at timestamptz NOT NULL DEFAULT now(),
+        event json NOT NULL, PRIMARY KEY (stream, seq));
+    CREATE TABLE receipts (
+        stream text COLLATE "C", command_id text COLLATE "C", at timestamptz NOT NULL DEFAULT now(),
+        receipt json NOT NULL, PRIMARY KEY (stream, command_id));
+    CREATE INDEX receipts_at ON receipts (at);
+    CREATE TABLE consumers (
+        kind text, consumer text COLLATE "C", ready boolean NOT NULL DEFAULT false, PRIMARY KEY (kind, consumer));
+    CREATE TABLE deliveries (
+        id bigint GENERATED ALWAYS AS IDENTITY, consumer text COLLATE "C", key text COLLATE "C",
+        stream text COLLATE "C" NOT NULL, seq bigint NOT NULL, at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (consumer, key, id));
+    CREATE INDEX deliveries_stream ON deliveries (consumer, stream, seq);
+    CREATE SEQUENCE leases;
+    CREATE TABLE consumer_keys (
+        consumer text COLLATE "C", key text COLLATE "C", state json,
+        lease bigint NOT NULL DEFAULT 0, attempts bigint NOT NULL DEFAULT 0,
+        ready_at timestamptz NOT NULL DEFAULT now(), last_error text,
+        PRIMARY KEY (consumer, key));
+    CREATE INDEX consumer_keys_lease ON consumer_keys (consumer, lease DESC);
+    ALTER TABLE deliveries SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_insert_scale_factor = 0.1);
+    ALTER TABLE consumer_keys SET (autovacuum_vacuum_scale_factor = 0.02);
+    CREATE TABLE timers (
+        kind text, id text COLLATE "C", command json NOT NULL, ready_at timestamptz NOT NULL,
+        lease bigint NOT NULL DEFAULT 0, attempts bigint NOT NULL DEFAULT 0,
+        last_error text, done_at timestamptz, PRIMARY KEY (kind, id));
+    CREATE INDEX timers_ready ON timers (kind, ready_at) WHERE done_at IS NULL;
+    CREATE INDEX timers_done ON timers (done_at) WHERE done_at IS NOT NULL;
+    """
+
+/// Who did what and why, views that can be listed and folded again, and keys that can be destroyed.
+const SCHEMA_2: str = """
+    ALTER TABLE events ADD COLUMN actor text NOT NULL DEFAULT '', ADD COLUMN root text NOT NULL DEFAULT '';
+    ALTER TABLE consumers ADD COLUMN wiped boolean NOT NULL DEFAULT false;
+    ALTER TABLE consumer_keys ADD COLUMN revision bigint NOT NULL DEFAULT 0, ADD COLUMN restart boolean NOT NULL DEFAULT false,
+        ADD COLUMN max_claims bigint NOT NULL DEFAULT 10, ADD COLUMN stream text COLLATE "C";
+    CREATE INDEX consumer_keys_stream ON consumer_keys (stream, consumer);
+    ALTER TABLE deliveries ADD COLUMN change smallint NOT NULL DEFAULT 0;
+    ALTER TABLE timers ADD COLUMN due_ms bigint NOT NULL DEFAULT 0, ADD COLUMN root text NOT NULL DEFAULT '',
+        ADD COLUMN max_claims bigint NOT NULL DEFAULT 10;
+    UPDATE timers SET due_ms = extract(epoch FROM ready_at) * 1000;
+    CREATE TABLE vault (subject text COLLATE "C" PRIMARY KEY, key text, at timestamptz NOT NULL DEFAULT now());
+    """
+
+/// A write lost the race; raised inside a transaction so that it rolls back.
+@derive(Copy)
+priv struct Stale {}
+
+priv struct Unknown { consumer: str }
+
+@derive(std.Json)
+priv struct EventRow { stream: str, seq: u64, at_ms: u64, command_id: str, actor: str, root: str, event: str }
+
+@derive(std.Json)
+priv struct RouteRow { kind: str, consumer: str, key: str, stream: str, seq: u64 }
+
+@derive(std.Json)
+priv struct KnownRow { kind: str, consumer: str }
+
+@derive(std.Json)
+priv struct KeyRow { key: str, seq: u64 }
+
+@derive(std.Json)
+priv struct NoticeRow { consumer: str, key: str, seq: u64, change: u64 }
+
+priv fn change_code(c: Change) -> u64 { match c { .New => 0, .Rewritten => 1, .Removed => 2, .Replayed => 3 } }
+
+priv fn change_of(code: u64) -> Change { match code { 1 => .Rewritten, 2 => .Removed, 3 => .Replayed, _ => .New } }
+
+priv fn event_row(x: Entry) -> EventRow {
+    EventRow { stream: x.meta.stream.clone(), seq: x.meta.seq, at_ms: x.meta.at_ms, command_id: x.meta.command_id.clone(), actor: x.meta.actor.clone(), root: x.meta.root.clone(), event: x.event.clone() }
+}
+
+priv fn text_of(cell: Option<Vec<u8>>) -> Option<str> {
+    match cell {
+        .None => .None,
+        .Some(b) => .Some(std.text.from_utf8_lossy(b)),
+    }
+}
+
+priv fn must(cell: Option<Vec<u8>>) -> str fails { pg.Error } { text_of(cell) ?? bad_row()? }
+
+priv fn u64_of(cell: Option<Vec<u8>>) -> u64 fails { pg.Error } {
+    std.num.parse_u64(text_of(cell) ?? "") ?? bad_row()?
+}
+
+priv fn bad_row<T>() -> T fails { pg.Error } { fail pg.Error.Codec("unexpected value in the event store") }
+
+priv fn t(s: str) -> pg.Param { pg.Param.text(s) }
+
+priv fn n(x: u64) -> pg.Param { pg.Param.text("$x") }
+
+priv fn rows(mut c: pg.Conn, sql: str, params: Vec<pg.Param>) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    c.query(sql, params, std.hash.fnv1a(std.bytes.of_str(sql)), .Auto)?
+}
+
+priv fn exec(mut c: pg.Conn, sql: str, params: Vec<pg.Param>) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    c.exec(sql, params, std.hash.fnv1a(std.bytes.of_str(sql)), .Auto)?
+}
+
+/// Like `exec`, for a write that must hit exactly one row.
+priv fn exec_one(mut c: pg.Conn, sql: str, params: Vec<pg.Param>) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale } {
+    if exec(mut c, sql, params)? != 1 { fail Stale {} }
+}
+
+priv fn pg_load(mut c: pg.Conn, streams: Vec<str>, command_id: str) -> Loaded needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // One statement, so everything comes from the same snapshot.
+    let got = rows(mut c, """
+        SELECT i.version, i.state_version, i.state, r.receipt, (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+        FROM json_array_elements_text($$1::json) WITH ORDINALITY AS s (stream, n)
+        LEFT JOIN instances i ON i.stream = s.stream
+        LEFT JOIN receipts r ON s.n = 1 AND r.stream = s.stream AND r.command_id = $$2
+        ORDER BY s.n
+        """, [t(std.json.encode<Vec<str>>(streams)), t(command_id)])?
+    let instances: Vec<Instance> = []
+    for row in got.rows {
+        instances.push(if row[0] is .None {
+            Instance { version: 0, state_version: 0, state: .None }
+        } else {
+            Instance { version: u64_of(row[0])?, state_version: u64_of(row[1])?, state: text_of(row[2]) }
+        })
+    }
+    let receipt: Option<Receipt> = match text_of(got.rows[0][3]) {
+        .None => .None,
+        .Some(json) => .Some(std.json.decode<Receipt>(json) ?? bad_row()?),
+    }
+    Loaded { instances: move instances, receipt: move receipt, now_ms: u64_of(got.rows[0][4])? }
+}
+
+/// Columns 0 to 6 of a row: stream, seq, time, command id, actor, root, event.
+priv const EVENT: str = "e.stream, e.seq, (extract(epoch FROM e.at) * 1000)::bigint, e.command_id, e.actor, e.root, e.event"
+
+priv fn entry_of(row: Vec<Option<Vec<u8>>>) -> Entry fails { pg.Error } {
+    Entry { meta: Meta { stream: must(row[0])?, seq: u64_of(row[1])?, at_ms: u64_of(row[2])?, command_id: must(row[3])?, actor: must(row[4])?, root: must(row[5])? }, event: must(row[6])? }
+}
+
+priv fn pg_history(mut c: pg.Conn, stream: str, after: u64, upto: u64, limit: u64) -> Vec<Entry> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, "SELECT $EVENT FROM events e WHERE e.stream = $$1 AND e.seq > $$2::bigint AND e.seq <= $$3::bigint ORDER BY e.seq LIMIT $$4::bigint", [t(stream), n(after), n(upto), n(limit)])?
+    let out: Vec<Entry> = []
+    for row in got.rows { out.push(entry_of(row)?) }
+    out
+}
+
+priv fn pg_commit(mut c: pg.Conn, x: Commit) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale, Unknown } {
+    c.tx { mut c => commit_in(mut c, x)? }?
+}
+
+/// Inside a transaction.
+priv fn commit_in(mut c: pg.Conn, x: Commit) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale, Unknown } {
+    let events: Vec<EventRow> = []
+    let routes: Vec<RouteRow> = []
+    let kinds: Vec<str> = []
+    let known: Vec<KnownRow> = []
+    for k in x.known {
+        kinds.push(k.kind.clone())
+        for consumer in k.consumers { known.push(KnownRow { kind: k.kind.clone(), consumer: consumer.clone() }) }
+    }
+    for p in x.parts {
+        for i in 0..p.entries.len() {
+            events.push(event_row(p.entries[i]))
+            for r in p.routes[i] { routes.push(RouteRow { kind: p.kind.clone(), consumer: r.consumer.clone(), key: r.key.clone(), stream: p.stream.clone(), seq: p.entries[i].meta.seq }) }
+        }
+    }
+    // Also takes a table lock that `pg_register` waits for.
+    let strangers = rows(mut c, """
+        SELECT i.consumer FROM consumers i
+        WHERE i.kind IN (SELECT json_array_elements_text($$1::json))
+          AND NOT EXISTS (SELECT 1 FROM json_to_recordset($$2::json) AS k (kind text, consumer text) WHERE k.kind = i.kind AND k.consumer = i.consumer)
+        LIMIT 1
+        """, [t(std.json.encode<Vec<str>>(kinds)), t(std.json.encode<Vec<KnownRow>>(known))])?
+    if strangers.rows.len() > 0 { fail Unknown { consumer: must(strangers.rows[0][0])? } }
+    for p in x.parts {
+        // Takes the row lock. Commands to one stream therefore commit one at a time, and delivery
+        // ids, handed out below, rise with `seq` within a stream.
+        exec_one(mut c, """
+            INSERT INTO instances AS i (stream, kind, version, state_version, state) VALUES ($$1, $$2, $$3::bigint, $$4::bigint, $$5)
+            ON CONFLICT (stream) DO UPDATE SET version = EXCLUDED.version, state_version = EXCLUDED.state_version, state = EXCLUDED.state
+            WHERE i.version = $$6::bigint
+            """, [t(p.stream), t(p.kind), n(p.expected + p.entries.len()), n(p.state_version), t(p.state), n(p.expected)])?
+    }
+    if x.receipt is .Some(receipt) {
+        exec_one(mut c, "INSERT INTO receipts (stream, command_id, receipt) VALUES ($$1, $$2, $$3) ON CONFLICT DO NOTHING",
+            [t(x.stream), t(x.command_id), t(std.json.encode<Receipt>(receipt))])?
+    }
+    if events.len() > 0 { put_events(mut c, events)? }
+    if routes.len() > 0 {
+        let json = std.json.encode<Vec<RouteRow>>(routes)
+        // Does not lock existing rows, so a busy key does not slow down commands.
+        let _ = exec(mut c, """
+            INSERT INTO consumer_keys (consumer, key, stream)
+            SELECT DISTINCT ON (1, 2) r.consumer, r.key, r.stream FROM json_to_recordset($$1::json) AS r (kind text, consumer text, key text, stream text)
+            JOIN consumers c ON c.kind = r.kind AND c.consumer = r.consumer
+            WHERE NOT EXISTS (SELECT 1 FROM consumer_keys k WHERE k.consumer = r.consumer AND k.key = r.key)
+            ORDER BY 1, 2 ON CONFLICT DO NOTHING
+            """, [t(json)])?
+        let _ = exec(mut c, """
+            INSERT INTO deliveries (consumer, key, stream, seq)
+            SELECT r.consumer, r.key, r.stream, r.seq FROM json_to_recordset($$1::json) AS r (kind text, consumer text, key text, stream text, seq bigint)
+            JOIN consumers c ON c.kind = r.kind AND c.consumer = r.consumer
+            ORDER BY r.stream, r.seq
+            """, [t(json)])?
+        // Sent by Postgres only if this transaction commits.
+        let _ = c.simple_query("NOTIFY hemo")?
+    }
+}
+
+/// Also replaces events that have the same number.
+priv fn put_events(mut c: pg.Conn, events: Vec<EventRow>) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = exec(mut c, """
+        INSERT INTO events (stream, seq, at, command_id, actor, root, event)
+        SELECT e.stream, e.seq, to_timestamp(e.at_ms / 1000.0), e.command_id, e.actor, e.root, e.event::json
+        FROM json_to_recordset($$1::json) AS e (stream text, seq bigint, at_ms bigint, command_id text, actor text, root text, event text)
+        ON CONFLICT (stream, seq) DO UPDATE SET at = EXCLUDED.at, command_id = EXCLUDED.command_id, actor = EXCLUDED.actor, root = EXCLUDED.root, event = EXCLUDED.event
+        """, [t(std.json.encode<Vec<EventRow>>(events))])?
+}
+
+/// Claims in its own statement, so a lease is committed before any work starts.
+///
+/// Keys take turns: the search starts after the key claimed last and then wraps around. It jumps from
+/// one key with deliveries to the next, so idle keys and long queues cost nothing.
+priv fn pg_claim(mut c: pg.Conn, consumer: str, o: ClaimOptions) -> Option<Batch> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let last = rows(mut c, "SELECT key FROM consumer_keys WHERE consumer = $$1 ORDER BY lease DESC LIMIT 1", [t(consumer)])?
+    if last.rows.len() == 0 { return .None }
+    // The smallest text after `key` in the "C" collation, as Postgres text cannot hold a zero byte.
+    let start = "${must(last.rows[0][0])?}\u{1}"
+    let got = claim_from(mut c, consumer, start, o)?
+    if got.rows.len() == 0 { got = claim_from(mut c, consumer, "", o)? }
+    if got.rows.len() == 0 { return .None }
+    let row = got.rows[0]
+    let key = must(row[0])?
+    let waiting = rows(mut c, "SELECT $EVENT, d.id, d.change, d.stream, d.seq FROM deliveries d LEFT JOIN events e ON e.stream = d.stream AND e.seq = d.seq WHERE d.consumer = $$1 AND d.key = $$2 ORDER BY d.id LIMIT $$3::bigint",
+        [t(consumer), t(key), n(o.limit)])?
+    let items: Vec<Delivery> = []
+    for w in waiting.rows {
+        let change = change_of(u64_of(w[8])?)
+        let x = if change == .Removed {
+            Entry { meta: Meta { stream: must(w[9])?, seq: u64_of(w[10])?, at_ms: 0, command_id: "", actor: "", root: "" }, event: "" }
+        } else {
+            entry_of(w)?
+        }
+        items.push(Delivery { id: u64_of(w[7])?, change, meta: x.meta.clone(), event: x.event.clone() })
+    }
+    .Some(Batch { consumer: consumer.clone(), key: move key, lease: u64_of(row[1])?, attempts: u64_of(row[2])?, state: text_of(row[3]), items: move items })
+}
+
+priv fn claim_from(mut c: pg.Conn, consumer: str, start: str, o: ClaimOptions) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    rows(mut c, """
+        WITH RECURSIVE queued (key) AS (
+            (SELECT key FROM deliveries WHERE consumer = $$1 AND key >= $$4 ORDER BY key LIMIT 1)
+            UNION ALL
+            SELECT (SELECT d.key FROM deliveries d WHERE d.consumer = $$1 AND d.key > q.key ORDER BY d.key LIMIT 1)
+            FROM queued q WHERE q.key IS NOT NULL
+        ), free AS (
+            SELECT r.key FROM queued q CROSS JOIN LATERAL (
+                SELECT k.key FROM consumer_keys k
+                WHERE k.consumer = $$1 AND k.key = q.key AND k.ready_at <= now() AND k.attempts < $$3::bigint
+                FOR UPDATE SKIP LOCKED
+            ) r
+            WHERE NOT EXISTS (SELECT 1 FROM consumers i WHERE i.consumer = $$1 AND NOT i.ready)
+              AND ($$5::bigint = 0
+                OR EXISTS (SELECT 1 FROM deliveries d WHERE d.consumer = $$1 AND d.key = r.key AND d.at <= now() - $$5::bigint * interval '1 millisecond')
+                OR (SELECT count(*) FROM (SELECT 1 FROM deliveries d WHERE d.consumer = $$1 AND d.key = r.key LIMIT $$6::bigint) x) >= $$6::bigint)
+            LIMIT 1
+        )
+        UPDATE consumer_keys k
+        SET lease = nextval('leases'), attempts = k.attempts + 1, max_claims = $$3::bigint, ready_at = now() + $$2::bigint * interval '1 millisecond'
+        FROM free WHERE k.consumer = $$1 AND k.key = free.key
+        RETURNING k.key, k.lease, k.attempts, CASE WHEN NOT k.restart THEN k.state END
+        """, [t(consumer), n(o.lease_ms), n(o.claims), t(start), n(o.wait_ms), n(o.limit)])?
+}
+
+priv fn pg_ack(mut c: pg.Conn, b: Batch, from: u64, count: u64, state: Option<str>, keep_ms: u64, emit: Option<Commit>) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale, Unknown } {
+    let saved = if state is .Some(json) { t(json) } else { pg.Param.null() }
+    // Exactly the ids this worker was given: a lower id can still commit later from another stream.
+    let ids: Vec<u64> = []
+    for i in from..from + count { ids.push(b.items[i].id) }
+    c.tx { mut c =>
+        exec_one(mut c, "UPDATE consumer_keys SET state = coalesce($$4::json, state), revision = CASE WHEN $$4::json IS NULL THEN revision ELSE nextval('leases') END, restart = restart AND $$4::json IS NULL, attempts = 0, last_error = NULL, ready_at = now() + $$5::bigint * interval '1 millisecond' WHERE consumer = $$1 AND key = $$2 AND lease = $$3::bigint",
+            [t(b.consumer), t(b.key), n(b.lease), saved.clone(), n(keep_ms)])?
+        if emit is .Some(x) { commit_in(mut c, x)? }
+        let _ = exec(mut c, "DELETE FROM deliveries WHERE consumer = $$1 AND key = $$2 AND id = ANY (ARRAY(SELECT json_array_elements_text($$3::json)::bigint))",
+            [t(b.consumer), t(b.key), t(std.json.encode<Vec<u64>>(ids))])?
+    }?
+}
+
+priv fn pg_nack(mut c: pg.Conn, b: Batch, why: str, delay_ms: u64) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale } {
+    exec_one(mut c, "UPDATE consumer_keys SET last_error = $$4, ready_at = now() + $$5::bigint * interval '1 millisecond' WHERE consumer = $$1 AND key = $$2 AND lease = $$3::bigint",
+        [t(b.consumer), t(b.key), n(b.lease), t(why), n(delay_ms)])?
+}
+
+priv fn pg_revive(mut c: pg.Conn, consumer: str, key: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    exec(mut c, "UPDATE consumer_keys SET attempts = 0, ready_at = now() WHERE consumer = $$1 AND key = $$2", [t(consumer), t(key)])? == 1
+}
+
+priv fn pg_read(mut c: pg.Conn, consumer: str, key: str) -> Option<Snapshot> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, "SELECT revision, state FROM consumer_keys WHERE consumer = $$1 AND key = $$2 AND state IS NOT NULL", [t(consumer), t(key)])?
+    if got.rows.len() == 0 { return .None }
+    .Some(Snapshot { key: key.clone(), revision: u64_of(got.rows[0][0])?, state: must(got.rows[0][1])? })
+}
+
+priv fn pg_list(mut c: pg.Conn, consumer: str, o: ListOptions) -> Vec<Snapshot> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, """
+        SELECT key, revision, state FROM consumer_keys
+        WHERE consumer = $$1 AND key > $$2 AND starts_with(key, $$3) AND state IS NOT NULL AND ($$4::jsonb IS NULL OR state::jsonb @> $$4::jsonb)
+        ORDER BY key LIMIT $$5::bigint
+        """, [t(consumer), t(o.after), t(o.prefix), match o.matching { .Some(json) => t(json), .None => pg.Param.null() }, n(o.limit)])?
+    let out: Vec<Snapshot> = []
+    for row in got.rows { out.push(Snapshot { key: must(row[0])?, revision: u64_of(row[1])?, state: must(row[2])? }) }
+    out
+}
+
+priv fn pg_seen(mut c: pg.Conn, consumer: str, stream: str, version: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, "SELECT 1 FROM deliveries WHERE consumer = $$1 AND stream = $$2 AND seq <= $$3::bigint UNION ALL SELECT 1 FROM consumers WHERE consumer = $$1 AND NOT ready LIMIT 1", [t(consumer), t(stream), n(version)])?
+    got.rows.len() == 0
+}
+
+/// A finished timer keeps its row, so a repeated delivery cannot schedule it again.
+priv fn pg_schedule(mut c: pg.Conn, kind: str, id: str, command: str, at_ms: u64, root: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    exec(mut c, """
+        INSERT INTO timers AS t (kind, id, command, ready_at, due_ms, root) VALUES ($$1, $$2, $$3, to_timestamp($$4::bigint / 1000.0), $$4::bigint, $$5)
+        ON CONFLICT (kind, id) DO UPDATE SET command = EXCLUDED.command, ready_at = EXCLUDED.ready_at, due_ms = EXCLUDED.due_ms, root = EXCLUDED.root,
+            lease = nextval('leases'), attempts = 0, last_error = NULL, done_at = NULL
+        WHERE CASE WHEN t.done_at IS NOT NULL THEN EXCLUDED.due_ms > t.due_ms ELSE EXCLUDED.due_ms <> t.due_ms OR EXCLUDED.command::text <> t.command::text END
+        """, [t(kind), t(id), t(command), n(at_ms), t(root)])? == 1
+}
+
+priv fn pg_unschedule(mut c: pg.Conn, kind: str, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    exec(mut c, "UPDATE timers SET done_at = now(), command = 'null' WHERE kind = $$1 AND id = $$2 AND done_at IS NULL", [t(kind), t(id)])? == 1
+}
+
+priv fn pg_claim_due(mut c: pg.Conn, kind: str, lease_ms: u64, claims: u64) -> Option<Due> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, """
+        UPDATE timers t
+        SET lease = nextval('leases'), attempts = t.attempts + 1, max_claims = $$3::bigint, ready_at = now() + $$2::bigint * interval '1 millisecond'
+        FROM (
+            SELECT kind, id FROM timers
+            WHERE kind = $$1 AND done_at IS NULL AND ready_at <= now() AND attempts < $$3::bigint
+            ORDER BY ready_at LIMIT 1 FOR UPDATE SKIP LOCKED
+        ) due
+        WHERE t.kind = due.kind AND t.id = due.id
+        RETURNING t.id, t.command, t.lease, t.attempts, t.due_ms, t.root
+        """, [t(kind), n(lease_ms), n(claims)])?
+    if got.rows.len() == 0 { return .None }
+    let row = got.rows[0]
+    .Some(Due { kind: kind.clone(), id: must(row[0])?, command: must(row[1])?, lease: u64_of(row[2])?, attempts: u64_of(row[3])?, due_ms: u64_of(row[4])?, root: must(row[5])? })
+}
+
+/// The command goes, as it can hold personal data.
+priv fn pg_finish(mut c: pg.Conn, d: Due) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale } {
+    exec_one(mut c, "UPDATE timers SET done_at = now(), last_error = NULL, command = 'null' WHERE kind = $$1 AND id = $$2 AND lease = $$3::bigint AND done_at IS NULL", [t(d.kind), t(d.id), n(d.lease)])?
+}
+
+priv fn pg_postpone(mut c: pg.Conn, d: Due, why: str, delay_ms: u64) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale } {
+    exec_one(mut c, "UPDATE timers SET last_error = $$4, ready_at = now() + $$5::bigint * interval '1 millisecond' WHERE kind = $$1 AND id = $$2 AND lease = $$3::bigint AND done_at IS NULL",
+        [t(d.kind), t(d.id), n(d.lease), t(why), n(delay_ms)])?
+}
+
+priv fn pg_revive_timer(mut c: pg.Conn, kind: str, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    exec(mut c, "UPDATE timers SET attempts = 0, ready_at = now() WHERE kind = $$1 AND id = $$2 AND done_at IS NULL", [t(kind), t(id)])? == 1
+}
+
+priv fn pg_register(mut c: pg.Conn, kind: str, consumer: str) -> Installed needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, "SELECT ready, wiped FROM consumers WHERE kind = $$1 AND consumer = $$2", [t(kind), t(consumer)])?
+    if got.rows.len() == 1 {
+        if must(got.rows[0][0])? == "t" { return .Open }
+        // Already known to every sender.
+        if must(got.rows[0][1])? == "t" { return .Wiped }
+    }
+    c.tx { mut c =>
+        // Waits for every running commit, each of which has read this table, and holds back new ones
+        // until the row is there. After this, any event without a delivery was committed before it.
+        let _ = c.simple_query("LOCK TABLE consumers IN ACCESS EXCLUSIVE MODE")?
+        let _ = exec(mut c, "INSERT INTO consumers (kind, consumer) VALUES ($$1, $$2) ON CONFLICT DO NOTHING", [t(kind), t(consumer)])?
+    }?
+    .New
+}
+
+priv fn pg_next_stream(mut c: pg.Conn, kind: str, after: str) -> Option<Recorded> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, "SELECT stream, version FROM instances WHERE kind = $$1 AND stream > $$2 ORDER BY stream LIMIT 1", [t(kind), t(after)])?
+    if got.rows.len() == 0 { return .None }
+    .Some(Recorded { stream: must(got.rows[0][0])?, version: u64_of(got.rows[0][1])?, count: 0 })
+}
+
+priv fn pg_refill(mut c: pg.Conn, kind: str, consumer: str, stream: str, upto: u64, keys: Vec<(u64, str)>, change: Change) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale } {
+    let list: Vec<KeyRow> = []
+    for x in keys { list.push(KeyRow { key: x.1.clone(), seq: x.0 }) }
+    let json = std.json.encode<Vec<KeyRow>>(list)
+    c.tx { mut c =>
+        // The shared lock keeps the consumer from being opened, so nobody has acknowledged anything.
+        let filling = rows(mut c, "SELECT 1 FROM consumers WHERE kind = $$1 AND consumer = $$2 AND NOT ready FOR SHARE", [t(kind), t(consumer)])?
+        if filling.rows.len() != 1 { fail Stale {} }
+        // Holds back new events of this stream, so ids keep rising with `seq`.
+        let _ = rows(mut c, "SELECT 1 FROM instances WHERE stream = $$1 FOR UPDATE", [t(stream)])?
+        // Also for what is waiting: its keys may have been wiped while it was being committed.
+        let _ = exec(mut c, """
+            INSERT INTO consumer_keys (consumer, key, stream)
+            SELECT $$1, a.key, $$3 FROM (SELECT r.key FROM json_to_recordset($$2::json) AS r (key text) UNION SELECT d.key FROM deliveries d WHERE d.consumer = $$1 AND d.stream = $$3) a
+            ORDER BY 2 ON CONFLICT DO NOTHING
+            """, [t(consumer), t(json), t(stream)])?
+        let _ = exec(mut c, """
+            WITH old AS (DELETE FROM deliveries WHERE consumer = $$1 AND stream = $$2 RETURNING key, seq, change)
+            INSERT INTO deliveries (consumer, key, stream, seq, change)
+            SELECT $$1, a.key, $$2, a.seq, a.change FROM (
+                SELECT r.key, r.seq, $$5::smallint AS change FROM json_to_recordset($$3::json) AS r (key text, seq bigint)
+                UNION ALL SELECT old.key, old.seq, old.change FROM old WHERE old.seq > $$4::bigint
+            ) a ORDER BY a.seq
+            """, [t(consumer), t(stream), t(json), n(upto), n(change_code(change))])?
+    }?
+}
+
+/// The consumers of the stream's kind come first in the index, so the search is by both.
+priv fn pg_replace(mut c: pg.Conn, r: Replace) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Stale } {
+    let put: Vec<EventRow> = []
+    for x in r.put { put.push(event_row(x)) }
+    let notify: Vec<NoticeRow> = []
+    for x in r.notify { notify.push(NoticeRow { consumer: x.2.consumer.clone(), key: x.2.key.clone(), seq: x.0, change: change_code(x.1) }) }
+    let gone = std.json.encode<Vec<u64>>(r.remove)
+    let touched = r.remove.clone()
+    for x in r.put { touched.push(x.meta.seq) }
+    let kept: Vec<Route> = []
+    for f in r.refold { kept.push(Route { consumer: f.consumer.clone(), key: f.key.clone() }) }
+    try {
+        c.tx { mut c =>
+            exec_one(mut c, "UPDATE instances SET version = version + 1, state_version = $$3::bigint, state = $$4 WHERE stream = $$1 AND version = $$2::bigint",
+                [t(r.stream), n(r.expected), n(r.state_version), t(r.state)])?
+            // The row lock above keeps new deliveries of this stream out.
+            if r.after.len() > 0 {
+                let waiting = rows(mut c, "SELECT 1 FROM deliveries WHERE consumer IN (SELECT json_array_elements_text($$2::json)) AND stream = $$1 AND seq IN (SELECT json_array_elements_text($$3::json)::bigint) LIMIT 1",
+                    [t(r.stream), t(std.json.encode<Vec<str>>(r.after)), t(std.json.encode<Vec<u64>>(touched))])?
+                if waiting.rows.len() > 0 { fail Busy {} }
+            }
+            let _ = exec(mut c, "DELETE FROM events WHERE stream = $$1 AND seq IN (SELECT json_array_elements_text($$2::json)::bigint)", [t(r.stream), t(gone)])?
+            let _ = exec(mut c, "DELETE FROM deliveries WHERE consumer IN (SELECT consumer FROM consumers WHERE kind = $$3) AND stream = $$1 AND seq IN (SELECT json_array_elements_text($$2::json)::bigint)",
+                [t(r.stream), t(gone), t(r.kind)])?
+            if put.len() > 0 { put_events(mut c, put)? }
+            let _ = exec(mut c, """
+                WITH gone AS (
+                    DELETE FROM consumer_keys k WHERE k.stream = $$1 AND k.consumer IN (SELECT json_array_elements_text($$2::json))
+                      AND NOT EXISTS (SELECT 1 FROM json_to_recordset($$3::json) AS f (consumer text, key text) WHERE f.consumer = k.consumer AND f.key = k.key)
+                    RETURNING consumer, key)
+                DELETE FROM deliveries d USING gone WHERE d.consumer = gone.consumer AND d.key = gone.key
+                """, [t(r.stream), t(std.json.encode<Vec<str>>(r.own)), t(std.json.encode<Vec<Route>>(kept))])?
+            for f in r.refold {
+                // A new lease number, so a worker that is busy with the old events cannot save its result.
+                let _ = exec(mut c, """
+                    INSERT INTO consumer_keys AS k (consumer, key, stream, restart) SELECT $$1, $$2, $$3, true WHERE EXISTS (SELECT 1 FROM consumers WHERE consumer = $$1)
+                    ON CONFLICT (consumer, key) DO UPDATE SET restart = true, lease = nextval('leases'), attempts = 0, ready_at = now(), last_error = NULL
+                    """, [t(f.consumer), t(f.key), t(r.stream)])?
+                let _ = exec(mut c, """
+                    WITH old AS (DELETE FROM deliveries WHERE consumer = $$1 AND key = $$2 RETURNING seq, change)
+                    INSERT INTO deliveries (consumer, key, stream, seq, change)
+                    SELECT $$1, $$2, $$3, s.seq, CASE WHEN EXISTS (SELECT 1 FROM old WHERE old.seq = s.seq AND old.change = 0) THEN 0 ELSE 3 END
+                    FROM (SELECT json_array_elements_text($$4::json)::bigint seq) s
+                    WHERE EXISTS (SELECT 1 FROM consumers WHERE consumer = $$1) ORDER BY s.seq
+                    """, [t(f.consumer), t(f.key), t(r.stream), t(std.json.encode<Vec<u64>>(f.seqs))])?
+            }
+            if notify.len() > 0 {
+                let _ = exec(mut c, """
+                    INSERT INTO deliveries (consumer, key, stream, seq, change)
+                    SELECT x.consumer, x.key, $$1, x.seq, x.change FROM json_to_recordset($$2::json) AS x (consumer text, key text, seq bigint, change smallint)
+                    JOIN consumers i ON i.kind = $$3 AND i.consumer = x.consumer ORDER BY x.seq
+                    """, [t(r.stream), t(std.json.encode<Vec<NoticeRow>>(notify)), t(r.kind)])?
+            }
+            for consumer in r.wipe { wipe_in(mut c, consumer)? }
+            if r.forget { let _ = exec(mut c, "DELETE FROM receipts WHERE stream = $$1", [t(r.stream)])? }
+            let _ = c.simple_query("NOTIFY hemo")?
+        }?
+        true
+    } catch { Busy {} => false, _ => ? }
+}
+
+/// Raised inside a transaction so that it rolls back.
+@derive(Copy)
+priv struct Busy {}
+
+priv fn wipe_in(mut c: pg.Conn, consumer: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = exec(mut c, "UPDATE consumers SET ready = false, wiped = true WHERE consumer = $$1", [t(consumer)])?
+    let _ = exec(mut c, "DELETE FROM deliveries WHERE consumer = $$1", [t(consumer)])?
+    let _ = exec(mut c, "DELETE FROM consumer_keys WHERE consumer = $$1", [t(consumer)])?
+}
+
+priv fn pg_wipe(mut c: pg.Conn, consumer: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    c.tx { mut c => wipe_in(mut c, consumer)? }?
+}
+
+priv fn pg_keep_key(mut c: pg.Conn, subject: str, key: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = exec(mut c, "INSERT INTO vault (subject, key) VALUES ($$1, $$2) ON CONFLICT DO NOTHING", [t(subject), t(key)])?
+    pg_find_key(mut c, subject)?
+}
+
+priv fn pg_find_key(mut c: pg.Conn, subject: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, "SELECT key FROM vault WHERE subject = $$1", [t(subject)])?
+    if got.rows.len() == 0 { .None } else { text_of(got.rows[0][0]) }
+}
+
+priv fn pg_shred_key(mut c: pg.Conn, subject: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // The row stays, so that nobody makes a new key under the same name.
+    let got = rows(mut c, "WITH old AS (SELECT key FROM vault WHERE subject = $$1) INSERT INTO vault AS v (subject) VALUES ($$1) ON CONFLICT (subject) DO UPDATE SET key = NULL, at = now() RETURNING (SELECT key IS NOT NULL FROM old)", [t(subject)])?
+    (text_of(got.rows[0][0]) ?? "f") == "t"
+}
+
+priv fn pg_open_consumer(mut c: pg.Conn, kind: str, consumer: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = exec(mut c, "UPDATE consumers SET ready = true, wiped = false WHERE kind = $$1 AND consumer = $$2", [t(kind), t(consumer)])?
+    let _ = c.simple_query("NOTIFY hemo")?
+}
+
+priv fn pg_uninstall(mut c: pg.Conn, consumer: str) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    c.tx { mut c =>
+        // Waits for running commits, so none of them adds a delivery after the deletes.
+        let _ = c.simple_query("LOCK TABLE consumers IN ACCESS EXCLUSIVE MODE")?
+        let _ = exec(mut c, "DELETE FROM consumers WHERE consumer = $$1", [t(consumer)])?
+    }?
+    // Separate, so that commands do not wait for a long delete. If it is interrupted, repeat it.
+    let _ = exec(mut c, "DELETE FROM deliveries WHERE consumer = $$1", [t(consumer)])?
+    let _ = exec(mut c, "DELETE FROM consumer_keys WHERE consumer = $$1", [t(consumer)])?
+}
+
+priv fn pg_status(mut c: pg.Conn) -> Vec<Lag> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = rows(mut c, """
+        SELECT i.consumer, bool_and(i.ready)::text, max(coalesce(d.waiting, 0)), max(coalesce(k.parked, 0)), max(coalesce(d.oldest, 0)), max(k.error)
+        FROM consumers i
+        LEFT JOIN (SELECT consumer, count(*) waiting, extract(epoch FROM now() - min(at))::bigint oldest FROM deliveries GROUP BY 1) d USING (consumer)
+        LEFT JOIN (
+            SELECT consumer, count(*) FILTER (WHERE attempts >= max_claims AND ready_at <= now()) parked, max(last_error) error
+            FROM consumer_keys r WHERE attempts > 0 AND EXISTS (SELECT 1 FROM deliveries x WHERE x.consumer = r.consumer AND x.key = r.key) GROUP BY 1
+        ) k USING (consumer)
+        GROUP BY 1
+        UNION ALL
+        SELECT 'timers:' || kind, 'true', count(*), count(*) FILTER (WHERE attempts >= max_claims), extract(epoch FROM now() - min(ready_at))::bigint, max(last_error)
+        FROM timers WHERE done_at IS NULL AND ready_at <= now() GROUP BY kind
+        ORDER BY 1
+        """, [])?
+    let out: Vec<Lag> = []
+    for r in got.rows {
+        out.push(Lag { name: must(r[0])?, ready: must(r[1])? == "true", waiting: u64_of(r[2])?, parked: u64_of(r[3])?, oldest_s: u64_of(r[4])?, error: text_of(r[5]) })
+    }
+    out
+}
+
+priv fn pg_prune(mut c: pg.Conn, days: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    // A waiting delivery can still repeat any command its policy sent since the event was recorded.
+    let receipts = exec(mut c, """
+        DELETE FROM receipts WHERE ctid = ANY (ARRAY(
+            SELECT r.ctid FROM receipts r
+            WHERE r.at < least(now() - $$1::bigint * interval '1 day', (SELECT min(at) FROM deliveries))
+              AND NOT EXISTS (SELECT 1 FROM timers t WHERE t.id || '@' || t.due_ms = r.command_id AND t.done_at IS NULL)
+            LIMIT 5000))
+        """, [n(days)])?
+    let timers = exec(mut c, """
+        DELETE FROM timers WHERE ctid = ANY (ARRAY(
+            SELECT ctid FROM timers
+            WHERE done_at < least(now() - $$1::bigint * interval '1 day', (SELECT min(at) FROM deliveries)) LIMIT 5000))
+        """, [n(days)])?
+    (receipts + timers).to_u64()
+}
+
+/// Watches the socket, not the tables. A lost notification costs at most `max_ms`.
+priv fn pg_wait(mut c: pg.Conn, max_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    c.listen("hemo")?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < max_ms * 1_000_000 {
+        if c.poll_notification()? is .Some(_) {
+            let _ = c.drain_notifications()
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Refuses a server that can lose a commit it already confirmed, and tables this code does not know.
+/// The timeouts keep a stuck client from holding a lock that others wait for.
+priv fn prepare(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = c.simple_query("SET search_path = hemo; SET lock_timeout = '10s'; SET idle_in_transaction_session_timeout = '30s'; SET statement_timeout = '5min'")?
+    let got = c.simple_query("SELECT current_setting('fsync'), current_setting('synchronous_commit'), to_regclass('hemo.meta') IS NOT NULL")?
+    let row = got[0].rows[0]
+    if must(row[0])? == "off" || must(row[1])? == "off" { fail pg.Error.Config("fsync and synchronous_commit must be on") }
+    if must(row[2])? != "t" || schema_version(mut c)? < migrations().len() { fail pg.Error.Config("the tables are missing or older than this program: run migrate") }
+}
+
+priv fn schema_version(mut c: pg.Conn) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    u64_of(c.simple_query("SELECT version FROM hemo.meta")?[0].rows[0][0])?
+}
+
+priv fn pg_open(config: pg.Config) -> Shared<Mutex<pg.Conn>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let c = pg.connect(config)?
+    match move (try prepare(mut c)) {
+        .Ok(_) => Shared.new_mutex<pg.Conn>(move c),
+        .Err(e) => { pg.Conn.close(move c); fail e }
+    }
+}
+
+priv fn pg_close(move db: Shared<Mutex<pg.Conn>>) needs { std.sys.Net, std.sys.Poll } {
+    Shared.release_mutex_with(move db) { move c => pg.Conn.close(move c) }
+}
+
+priv fn settle<T>(move r: Result<T, StoreError>) -> T fails { StoreError } {
+    match move r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn backend(e: pg.Error) -> StoreError {
+    // Two commits creating the same new keys in opposite order can deadlock. Postgres rolls one back.
+    if e is .Server(s) && (s.is_deadlock() || s.is_serialization_failure()) { .Conflict } else { .Backend(std.text.show(e)) }
+}
+
+/// Creates or upgrades the tables, in the Postgres schema `hemo`. Safe to run twice, also at once.
+pub fn migrate(config: pg.Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let c = pg.connect(config)?
+    defer pg.Conn.close(move c)
+    c.tx { mut c =>
+        let _ = c.simple_query("SELECT pg_advisory_xact_lock(7236518)")?
+        let _ = c.simple_query("CREATE SCHEMA IF NOT EXISTS hemo; SET LOCAL search_path = hemo; CREATE TABLE IF NOT EXISTS meta (version bigint NOT NULL); INSERT INTO meta SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM meta)")?
+        let all = migrations()
+        for i in schema_version(mut c)?..all.len() {
+            let _ = c.simple_query(all[i])?
+            let _ = c.simple_query("UPDATE meta SET version = ${i + 1}")?
+        }
+    }?
+}
+
+/// One connection behind a mutex.
+pub layer EventStore.Postgres(config: pg.Config): EventStore needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let db: Shared<Mutex<pg.Conn>> = pg_open(config)?
+    defer pg_close(move db)
+    fn load(streams: Vec<str>, command_id: str) -> Loaded fails { StoreError } {
+        settle<Loaded>(db.with_mutex { mut c => try { .Ok(pg_load(mut c, streams, command_id)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn history(stream: str, after: u64, upto: u64, limit: u64) -> Vec<Entry> fails { StoreError } {
+        settle<Vec<Entry>>(db.with_mutex { mut c => try { .Ok(pg_history(mut c, stream, after, upto, limit)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn commit(x: Commit) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_commit(mut c, x)?) } catch { Stale {} => .Err(.Conflict), Unknown { consumer } => .Err(.Outdated(consumer)), e => .Err(backend(e)) } })?
+    }
+    fn claim(consumer: str, o: ClaimOptions) -> Option<Batch> fails { StoreError } {
+        settle<Option<Batch>>(db.with_mutex { mut c => try { .Ok(pg_claim(mut c, consumer, o)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn ack(b: Batch, from: u64, count: u64, state: Option<str>, keep_ms: u64, emit: Option<Commit>) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_ack(mut c, b, from, count, state, keep_ms, emit)?) } catch { Stale {} => .Err(.Conflict), Unknown { consumer } => .Err(.Outdated(consumer)), e => .Err(backend(e)) } })?
+    }
+    fn nack(b: Batch, why: str, delay_ms: u64) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_nack(mut c, b, why, delay_ms)?) } catch { Stale {} => .Err(.Conflict), e => .Err(backend(e)) } })?
+    }
+    fn revive(consumer: str, key: str) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_revive(mut c, consumer, key)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn read(consumer: str, key: str) -> Option<Snapshot> fails { StoreError } {
+        settle<Option<Snapshot>>(db.with_mutex { mut c => try { .Ok(pg_read(mut c, consumer, key)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn list(consumer: str, o: ListOptions) -> Vec<Snapshot> fails { StoreError } {
+        settle<Vec<Snapshot>>(db.with_mutex { mut c => try { .Ok(pg_list(mut c, consumer, o)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn seen(consumer: str, stream: str, version: u64) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_seen(mut c, consumer, stream, version)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn schedule(kind: str, id: str, command: str, at_ms: u64, root: str) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_schedule(mut c, kind, id, command, at_ms, root)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn unschedule(kind: str, id: str) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_unschedule(mut c, kind, id)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn claim_due(kind: str, lease_ms: u64, claims: u64) -> Option<Due> fails { StoreError } {
+        settle<Option<Due>>(db.with_mutex { mut c => try { .Ok(pg_claim_due(mut c, kind, lease_ms, claims)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn finish(d: Due) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_finish(mut c, d)?) } catch { Stale {} => .Err(.Conflict), e => .Err(backend(e)) } })?
+    }
+    fn postpone(d: Due, why: str, delay_ms: u64) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_postpone(mut c, d, why, delay_ms)?) } catch { Stale {} => .Err(.Conflict), e => .Err(backend(e)) } })?
+    }
+    fn revive_timer(kind: str, id: str) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_revive_timer(mut c, kind, id)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn register(kind: str, consumer: str) -> Installed fails { StoreError } {
+        settle<Installed>(db.with_mutex { mut c => try { .Ok(pg_register(mut c, kind, consumer)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn next_stream(kind: str, after: str) -> Option<Recorded> fails { StoreError } {
+        settle<Option<Recorded>>(db.with_mutex { mut c => try { .Ok(pg_next_stream(mut c, kind, after)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn refill(kind: str, consumer: str, stream: str, upto: u64, keys: Vec<(u64, str)>, change: Change) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_refill(mut c, kind, consumer, stream, upto, keys, change)?) } catch { Stale {} => .Err(.Conflict), e => .Err(backend(e)) } })?
+    }
+    fn open(kind: str, consumer: str) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_open_consumer(mut c, kind, consumer)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn wipe(consumer: str) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_wipe(mut c, consumer)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn uninstall(consumer: str) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_uninstall(mut c, consumer)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn replace(r: Replace) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_replace(mut c, r)?) } catch { Stale {} => .Err(.Conflict), e => .Err(backend(e)) } })?
+    }
+    fn keep_key(subject: str, key: str) -> Option<str> fails { StoreError } {
+        settle<Option<str>>(db.with_mutex { mut c => try { .Ok(pg_keep_key(mut c, subject, key)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn find_key(subject: str) -> Option<str> fails { StoreError } {
+        settle<Option<str>>(db.with_mutex { mut c => try { .Ok(pg_find_key(mut c, subject)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn shred_key(subject: str) -> bool fails { StoreError } {
+        settle<bool>(db.with_mutex { mut c => try { .Ok(pg_shred_key(mut c, subject)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn status() -> Vec<Lag> fails { StoreError } {
+        settle<Vec<Lag>>(db.with_mutex { mut c => try { .Ok(pg_status(mut c)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn prune(days: u64) -> u64 fails { StoreError } {
+        settle<u64>(db.with_mutex { mut c => try { .Ok(pg_prune(mut c, days)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn wait(max_ms: u64) -> () fails { StoreError } {
+        settle<()>(db.with_mutex { mut c => try { .Ok(pg_wait(mut c, max_ms)?) } catch { e => .Err(backend(e)) } })?
+    }
+    fn started() -> u64 { 0 }
+    fn note(_n: Note) -> () {}
+}

@@ -1,0 +1,129 @@
+/// Numbers and traces of everything a process does.
+namespace hemo
+
+pub service Metrics {
+    fn count(n: Note, took_us: u64) -> ();
+    fn text() -> str;
+}
+
+/// In the format Prometheus reads. Counted since the process started, so each process has its own;
+/// only the lag is about the whole database.
+pub fn metrics() -> str needs { EventStore, Metrics } fails { StoreError } { "${Metrics.text()}${lag_text(EventStore.status()?)}" }
+
+/// Upper bounds of the duration buckets.
+const BUCKETS_MS: [u64; 8] = [1, 5, 10, 50, 100, 500, 1000, 5000]
+
+priv struct Series { what: str, name: str, outcome: str, count: u64, events: u64, sum_us: u64, buckets: Vec<u64> }
+
+@derive(std.Json)
+priv struct OtlpValue { stringValue: str }
+
+@derive(std.Json)
+priv struct OtlpAttribute { key: str, value: OtlpValue }
+
+@derive(std.Json)
+priv struct OtlpStatus { code: u64 }
+
+@derive(std.Json)
+priv struct OtlpSpan { traceId: str, spanId: str, name: str, kind: u64, startTimeUnixNano: str, endTimeUnixNano: str, attributes: Vec<OtlpAttribute>, status: OtlpStatus }
+
+@derive(std.Json)
+priv struct OtlpScope { name: str }
+
+@derive(std.Json)
+priv struct OtlpScopeSpans { scope: OtlpScope, spans: Vec<OtlpSpan> }
+
+@derive(std.Json)
+priv struct OtlpResource { attributes: Vec<OtlpAttribute> }
+
+@derive(std.Json)
+priv struct OtlpResourceSpans { resource: OtlpResource, scopeSpans: Vec<OtlpScopeSpans> }
+
+@derive(std.Json)
+priv struct OtlpTraces { resourceSpans: Vec<OtlpResourceSpans> }
+
+priv fn attribute(key: str, value: str) -> OtlpAttribute { OtlpAttribute { key: key.clone(), value: OtlpValue { stringValue: value.clone() } } }
+
+/// One span as a line of OTLP/JSON. Everything that followed from one command shares a trace, whatever
+/// process did it, since the trace id comes from `root`. Ids, never contents.
+priv fn span_line(service: str, n: Note, end_ns: u64, took_ns: u64) -> str {
+    let trace = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(n.root)))
+    let span = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("${n.what} ${n.name} ${n.command_id} $end_ns")))
+    std.json.encode<OtlpTraces>(OtlpTraces { resourceSpans: [OtlpResourceSpans {
+        resource: OtlpResource { attributes: [attribute("service.name", service)] },
+        scopeSpans: [OtlpScopeSpans { scope: OtlpScope { name: "hemo" }, spans: [OtlpSpan {
+            traceId: trace[0..32].clone(), spanId: span[0..16].clone(), name: "${n.what} ${n.name}", kind: 1,
+            startTimeUnixNano: "${end_ns - took_ns}", endTimeUnixNano: "$end_ns",
+            attributes: [attribute("hemo.outcome", n.outcome), attribute("hemo.command_id", n.command_id), attribute("hemo.root", n.root), attribute("hemo.events", "${n.events}")],
+            status: OtlpStatus { code: if n.outcome == "ok" || n.outcome == "repeated" || n.outcome == "rejected" { 1 } else { 2 } },
+        }] }],
+    }] })
+}
+
+priv fn count_note(mut all: Vec<Series>, n: Note, took_us: u64) {
+    let at = all.len()
+    for i in 0..all.len() { if all[i].what == n.what && all[i].name == n.name && all[i].outcome == n.outcome { at = i } }
+    if at == all.len() { all.push(Series { what: n.what.clone(), name: n.name.clone(), outcome: n.outcome.clone(), count: 0, events: 0, sum_us: 0, buckets: [0, 0, 0, 0, 0, 0, 0, 0] }) }
+    all[at].count += 1
+    all[at].events += n.events
+    all[at].sum_us += took_us
+    for b in 0..BUCKETS_MS.len() { if took_us <= BUCKETS_MS[b] * 1000 { all[at].buckets[b] += 1 } }
+}
+
+/// Seconds, as `0.001234`.
+priv fn seconds(us: u64) -> str {
+    let rest = "${us % 1_000_000}"
+    while rest.len() < 6 { rest = "0$rest" }
+    "${us / 1_000_000}.$rest"
+}
+
+priv fn counts_text(all: Vec<Series>) -> str {
+    let out = "# TYPE hemo_duration_seconds histogram\n"
+    for s in all {
+        let labels = "what=\"${s.what}\",name=\"${s.name}\",outcome=\"${s.outcome}\""
+        for b in 0..BUCKETS_MS.len() { out = "${out}hemo_duration_seconds_bucket{$labels,le=\"${seconds(BUCKETS_MS[b] * 1000)}\"} ${s.buckets[b]}\n" }
+        out = "${out}hemo_duration_seconds_bucket{$labels,le=\"+Inf\"} ${s.count}\nhemo_duration_seconds_sum{$labels} ${seconds(s.sum_us)}\nhemo_duration_seconds_count{$labels} ${s.count}\n"
+    }
+    out = "$out# TYPE hemo_events_total counter\n"
+    for s in all { if s.events > 0 { out = "${out}hemo_events_total{what=\"${s.what}\",name=\"${s.name}\",outcome=\"${s.outcome}\"} ${s.events}\n" } }
+    out
+}
+
+priv fn lag_text(lags: Vec<Lag>) -> str {
+    let out = "# TYPE hemo_waiting gauge\n"
+    for l in lags { out = "${out}hemo_waiting{name=\"${l.name}\"} ${l.waiting}\n" }
+    out = "$out# TYPE hemo_parked gauge\n"
+    for l in lags { out = "${out}hemo_parked{name=\"${l.name}\"} ${l.parked}\n" }
+    out = "$out# TYPE hemo_oldest_seconds gauge\n"
+    for l in lags { out = "${out}hemo_oldest_seconds{name=\"${l.name}\"} ${l.oldest_s}\n" }
+    out
+}
+
+pub layer Metrics.Memory: Metrics {
+    let all: Shared<Mutex<Vec<Series>>> = Shared.new_mutex<Vec<Series>>([])
+    fn count(n: Note, took_us: u64) -> () { all.with_mutex { mut m => count_note(mut m, n, took_us) } }
+    fn text() -> str { all.with_mutex { mut m => counts_text(m) } }
+}
+
+/// Wraps the store that is provided before it. With `traces`, also appends a span to that file for
+/// everything done, one OTLP/JSON line each, which the OpenTelemetry Collector's `otlpjsonfile`
+/// receiver reads. An empty `traces` writes none; a file that cannot be written is ignored.
+///
+/// `provide { hemo.EventStore.Postgres(config), hemo.Metrics.Memory, hemo.EventStore.Observed("shop", "traces.jsonl") } { .. }`
+pub layer EventStore.Observed(service: str, traces: str): EventStore needs { EventStore, Metrics, std.sys.Clock, std.sys.Fs } {
+    fn started() -> u64 { std.sys.Clock.now() }
+    fn note(n: Note) -> () {
+        EventStore.note(n)
+        let took = std.sys.Clock.now() - n.since
+        Metrics.count(n, took / 1000)
+        if traces != "" { append_line(traces, span_line(service, n, std.sys.Clock.wall().ns.to_u64(), took)) }
+    }
+    ..
+}
+
+/// One write per line, so that processes can share the file.
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n") ?? ()
+}

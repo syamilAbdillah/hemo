@@ -1,0 +1,74 @@
+namespace domain
+
+const SECRET: str = "test secret"
+
+priv fn token(id: str, roles: Vec<str>, ms: u64) -> str needs { std.sys.Clock } {
+    web.sign_token(SECRET, web.Who { id: id.clone(), roles: roles.clone(), until_ms: std.sys.Clock.wall().ns.to_u64() / 1_000_000 + ms })
+}
+
+priv fn open(id: str) -> account.Command { account.Command.Open { id: id.clone() } }
+
+test "the typed client sends, reads its own writes, and asks" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, hemo.Metrics.Memory, SiteApp(SECRET), http.Call.Loopback } {
+        let _ = hemo.install(shop.Bank {})?
+        let teller = web.Site { url: "http://bank.test", token: token("t", ["teller"], 60_000) }
+        assert teller.send(account.ACCOUNT, "1", open("a/b c")) is .Ok(_)
+        let .Ok(sent) = teller.send(account.ACCOUNT, "2", account.Command.Deposit { id: "a/b c", amount: 100 }) else { assert false; return }
+        assert sent.version == 2 && sent.reply == .Some("100")
+        assert teller.send(account.ACCOUNT, "2", account.Command.Deposit { id: "a/b c", amount: 100 }) is .Ok(s) && s == sent
+        assert teller.send(account.ACCOUNT, "2", account.Command.Deposit { id: "a/b c", amount: 7 }) is .Err(.Refused { status: 409, .. })
+        assert teller.send(account.ACCOUNT, "3", account.Command.Withdraw { id: "a/b c", amount: 101 }) is .Err(.Rejected(.Insufficient { balance: 100 }))
+        assert teller.read(account.Summaries {}, "a/b c", sent.mark()) is .Err(.Refused { status: 409, .. })
+        hemo.drain(shop.Bank {})?
+        assert teller.read_after(account.Summaries {}, "a/b c", sent) is .Ok(.Some(x)) && x.state.total_in == 100
+        assert teller.read(account.Summaries {}, "nobody") is .Ok(.None)
+        assert teller.list(account.Summaries {}, hemo.ListOptions { limit: 1, matching: .Some("{\"movements\":1}") }) is .Ok(p) && p.rows.len() == 1 && p.next == .Some("a/b c")
+        assert teller.ask(account.BusyQuery {}, account.Busy { at_least: 1 }) is .Ok(b) && b.net == 100
+        assert teller.events(account.ACCOUNT, "a/b c", 1) is .Ok(all) && all.len() == 1 && all[0].meta.actor == "t"
+    }
+}
+
+test "access is refused unless it was given" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, hemo.Metrics.Memory, SiteApp(SECRET), http.Call.Loopback } {
+        let _ = hemo.install(shop.Bank {})?
+        let teller = web.Site { url: "http://bank.test", token: token("t", ["teller"], 60_000) }
+        let ann = web.Site { url: "http://bank.test", token: token("ann", [], 60_000) }
+        let _ = teller.send(account.ACCOUNT, "1", open("ann"))
+        let _ = teller.send(account.ACCOUNT, "2", account.Command.Deposit { id: "ann", amount: 5 })
+        hemo.drain(shop.Bank {})?
+        // The same key as the teller's is another command.
+        assert ann.send(account.ACCOUNT, "1", account.Command.Withdraw { id: "ann", amount: 1 }) is .Ok(_)
+        assert ann.send(account.ACCOUNT, "3", account.Command.Deposit { id: "ann", amount: 1 }) is .Err(.Refused { status: 403, .. })
+        assert ann.send(account.ACCOUNT, "4", account.Command.Withdraw { id: "bob", amount: 1 }) is .Err(.Refused { status: 403, .. })
+        assert ann.read(account.Summaries {}, "ann") is .Ok(.Some(_))
+        assert ann.read(account.Summaries {}, "bob") is .Err(.Refused { status: 403, .. })
+        assert ann.list(account.Summaries {}) is .Err(.Refused { status: 403, .. })
+        assert ann.events(account.ACCOUNT, "bob") is .Err(.Refused { status: 403, .. })
+        for bad in ["", "x", "${ann.token}0", web.sign_token("other", web.Who { id: "t", roles: ["teller"], until_ms: 99_999_999_999_999 }), token("t", ["teller"], 0)] {
+            let site = web.Site { url: "http://bank.test", token: bad.clone() }
+            assert site.read(account.Summaries {}, "ann") is .Err(.Refused { status: 401, .. })
+        }
+    }
+}
+
+priv fn call(move req: http.TestReq) -> http.TestRes needs { http.Exchange, std.sys.Clock } { http.call_exchange(req.header("authorization", "Bearer ${token("t", ["teller"], 60_000)}")) }
+
+test "bad requests are told so" {
+    provide { std.sys.Host, hemo.EventStore.Memory, hemo.Metrics.Memory, Site(SECRET) } {
+        let _ = hemo.install(shop.Bank {})?
+        let cases: Vec<(str, u64)> = [
+            ("/views/nope?key=a", 404), ("/views/nope", 404), ("/nope", 404), ("/events/nope?id=a", 404), ("/views/summaries?limit=x", 400), ("/views/summaries?limit=99999999999999999999", 400),
+            ("/views/summaries?matching=%7B", 400), ("/views/summaries?key=a&at_least=x", 400), ("/views/summaries?key=%00", 400), ("/views/summaries?key=missing", 404), ("/events/account", 400), ("/views/summaries/watch", 400), ("/health", 200), ("/metrics", 200),
+        ]
+        for x in cases {
+            let got = call(http.TestReq.get(x.0)).status.to_u64()
+            assert "${x.0} $got" == "${x.0} ${x.1}"
+        }
+        assert call(http.TestReq.post("/commands/account").body_json("{}")).status == 400
+        assert call(http.TestReq.post("/commands/account").body_json("{\"Open\":{\"id\":\"a\"}}")).status == 400
+        assert call(http.TestReq.post("/commands/account").body_json("{\"Open\":{\"id\":\"a\"}}").header("idempotency-key", "k")).status == 200
+        assert call(http.TestReq.post("/commands/milestones").body_json("\"None\"").header("idempotency-key", "k")).status == 400
+        assert call(http.TestReq.post("/queries/busy").body_json("{}")).status == 400
+        assert call(http.TestReq.post("/queries/busy").body_json("{\"at_least\":0}")).status == 200
+    }
+}

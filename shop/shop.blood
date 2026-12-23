@@ -1,0 +1,120 @@
+/// A saga over two aggregates: an order is paid from an account, or cancelled if that is refused.
+///
+/// `Order` holds the progress. `Payment` acts on it and reports back.
+namespace shop
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Status { New, Placed, Paid, Cancelled }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct State { pub status: Status }
+
+@derive(Eq, Show, std.Json)
+pub enum Command {
+    Place { id: str, account: str, amount: u64 }
+    MarkPaid { id: str }
+    Cancel { id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Event {
+    Placed { id: str, account: str, amount: u64 }
+    Paid
+    Cancelled
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Rejection { AlreadyPlaced, NotPlaced }
+
+@derive(Copy)
+pub struct Order {}
+
+pub const ORDER: hemo.Of<Order, State, Command, Event, Rejection> = hemo.Of<Order, State, Command, Event, Rejection> { it: Order {} }
+
+impl hemo.Aggregate<State, Command, Event, Rejection> for Order {
+    fn kind(_a: Self) -> str { "order" }
+    fn initial(_a: Self) -> State { State { status: .New } }
+    fn key_of(_a: Self, c: Command) -> str {
+        match c {
+            .Place { id, .. } => id.clone(),
+            .MarkPaid(id) => id.clone(),
+            .Cancel(id) => id.clone(),
+        }
+    }
+    fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
+        match c {
+            .Place { id, account, amount } => if s.status is .New { .Ok([Event.Placed { id: id.clone(), account: account.clone(), amount }]) } else { .Err(.AlreadyPlaced) },
+            _ if !(s.status is .Placed) => .Err(.NotPlaced),
+            .MarkPaid(_) => .Ok([Event.Paid]),
+            .Cancel(_) => .Ok([Event.Cancelled]),
+        }
+    }
+    fn evolve(_a: Self, _s: State, e: Event, _m: hemo.Meta) -> State {
+        State { status: match e { .Placed { .. } => .Placed, .Paid => .Paid, .Cancelled => .Cancelled } }
+    }
+}
+
+impl hemo.Subscribers<Command, Event> for Order {
+    fn wire(_a: Self, mut w: hemo.Wire<Command, Event>) { w.policy(Payment {}, account.ACCOUNT) }
+}
+
+@derive(Copy)
+pub struct Payment {}
+
+impl hemo.Policy<Event, account.Command, account.Rejection, Command> for Payment {
+    fn name(_p: Self) -> str { "payment" }
+    fn keys(_p: Self, e: Event, m: hemo.Meta) -> Vec<str> { if e is .Placed { .. } { [m.stream.clone()] } else { [] } }
+    fn react(_p: Self, e: Event, _m: hemo.Meta) -> Vec<hemo.Step<account.Command>> {
+        match e {
+            .Placed { account, amount, .. } => [hemo.Step<account.Command>.Send(account.Command.Withdraw { id: account.clone(), amount })],
+            _ => [],
+        }
+    }
+    fn accepted(_p: Self, e: Event, _m: hemo.Meta, _c: account.Command) -> Vec<Command> {
+        match e { .Placed { id, .. } => [Command.MarkPaid { id: id.clone() }], _ => [] }
+    }
+    fn rejected(_p: Self, e: Event, _m: hemo.Meta, _c: account.Command, _why: account.Rejection) -> Vec<Command> {
+        match e { .Placed { id, .. } => [Command.Cancel { id: id.clone() }], _ => [] }
+    }
+}
+
+/// Everything the example is made of.
+@derive(Copy)
+pub struct Bank {}
+
+impl hemo.Model for Bank {
+    fn parts(_m: Self, mut p: hemo.Parts) {
+        p.replying(account.ACCOUNT)
+        p.feed(account.Inflow {})
+        p.query(account.BusyQuery {}, account.Summaries {})
+        p.aggregate(ORDER)
+        p.aggregate(hemo.saga(TRIP))
+    }
+}
+
+/// Pays and places an order in one commit, or neither.
+pub fn buy_now(command_id: str, order: str, from: str, amount: u64) -> Result<hemo.Receipt, hemo.SendError<str>> needs { hemo.EventStore } {
+    hemo.transact<str>("buy-now", command_id, "$order $from $amount", hemo.SendOptions {}) { mut tx =>
+        let s = tx.state(account.ACCOUNT, from)?
+        if s.balance < amount { return .Err(hemo.reject<str>("Insufficient")) }
+        tx.send(account.ACCOUNT, account.Command.Withdraw { id: from.clone(), amount })?
+        tx.record(ORDER, order, [Event.Placed { id: order.clone(), account: from.clone(), amount }, Event.Paid])
+    }
+}
+
+/// Books a trip for two: each pays a share, then someone must confirm in time, or both get it back.
+pub const TRIP: str = "trip"
+
+@derive(Eq, Show, std.Json)
+pub struct Trip { pub a: str, pub b: str, pub each: u64, pub confirm_within_ms: u64 }
+
+pub fn trip(mut f: hemo.Flow, t: Trip) -> Result<str, hemo.Halt> needs { hemo.EventStore } {
+    if f.send("pay-a", account.ACCOUNT, account.Command.Withdraw { id: t.a.clone(), amount: t.each })? is .Err(_) { return .Err(hemo.give_up("a cannot pay")) }
+    f.undo("refund-a", account.ACCOUNT, account.Command.Refund { id: t.a.clone(), amount: t.each })?
+    if f.send("pay-b", account.ACCOUNT, account.Command.Withdraw { id: t.b.clone(), amount: t.each })? is .Err(_) { return .Err(hemo.give_up("b cannot pay")) }
+    f.undo("refund-b", account.ACCOUNT, account.Command.Refund { id: t.b.clone(), amount: t.each })?
+    match f.signal_within<str>("confirm", t.confirm_within_ms)? {
+        .Some(who) => .Ok("confirmed by $who"),
+        .None => .Err(hemo.give_up("nobody confirmed")),
+    }
+}

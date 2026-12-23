@@ -1,0 +1,112 @@
+/// Every state an account can reach within a small money supply, and what the accounts do together.
+namespace account
+
+const CAP: u64 = 6
+
+/// The planted bug: closes an account that has been funded, so a refund would bounce.
+@derive(Copy)
+priv struct Leaky {}
+
+impl hemo.Aggregate<State, Command, Event, Rejection> for Leaky {
+    fn kind(_a: Self) -> str { "account" }
+    fn initial(_a: Self) -> State { hemo.Aggregate.initial(Account {}) }
+    fn key_of(_a: Self, c: Command) -> str { hemo.Aggregate.key_of(Account {}, c) }
+    fn decide(_a: Self, s: State, c: Command, ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
+        if s.status is .Open && c is .CloseUnfunded(_) { .Ok([Event.ClosedUnfunded]) } else { hemo.Aggregate.decide(Account {}, s, c, ctx) }
+    }
+    fn evolve(_a: Self, s: State, e: Event, m: hemo.Meta) -> State { hemo.Aggregate.evolve(Account {}, s, e, m) }
+    fn invariant(_a: Self, s: State) -> Option<str> { hemo.Aggregate.invariant(Account {}, s) }
+}
+
+impl hemo.Subscribers<Command, Event> for Leaky { fn wire(_a: Self, mut _w: hemo.Wire<Command, Event>) {} }
+
+priv fn commands() -> Vec<Command> {
+    let out: Vec<Command> = [Command.Open { id: "a" }, Command.CloseUnfunded { id: "a" }]
+    for n in 0..=CAP + 1 {
+        out.push(dep(n))
+        out.push(wd(n))
+        out.push(Command.Transfer { id: "a", to: "b", amount: n })
+        out.push(Command.Receive { id: "a", from: "b", amount: n })
+    }
+    out
+}
+
+test "no command sequence leaves a funded account closed" {
+    let good = hemo.explore(ACCOUNT, commands(), 1000) { s => s.balance <= CAP }
+    assert good.broken == .None && good.complete && good.states == 3 + CAP + 1
+    for name in ["Opened", "Sent", "ClosedUnfunded", "Insufficient", "InvalidAmount", "Funded", "AlreadyOpen", "NotOpen"] { assert good.seen.contains(name) }
+    let bad = hemo.explore(hemo.Of<Leaky, State, Command, Event, Rejection> { it: Leaky {} }, commands(), 1000) { s => s.balance <= CAP }
+    assert bad.broken is .Some(_) && bad.path.len() == 3
+}
+
+/// Money only moves: what the accounts hold is what came in from outside, once transfers have arrived.
+@derive(Copy)
+priv struct NothingLost { deposited: u64 }
+
+impl hemo.Relation for NothingLost {
+    fn broken(r: Self, w: hemo.World) -> Option<str> {
+        let sum: u64 = 0
+        for x in w.all(ACCOUNT) { sum += x.1.balance }
+        if sum > r.deposited || (w.settled && sum != r.deposited) { .Some("accounts hold $sum, ${r.deposited} came in") } else { .None }
+    }
+}
+
+@derive(Copy)
+priv struct Accounts {}
+
+impl hemo.Model for Accounts { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(ACCOUNT); p.feed(Inflow {}) } }
+
+/// The same, with a policy that forgets to bring refused money back.
+@derive(Copy)
+priv struct Careless {}
+
+impl hemo.Policy<Event, Command, Rejection, Command> for Careless {
+    fn name(_p: Self) -> str { "transfers" }
+    fn keys(_p: Self, e: Event, m: hemo.Meta) -> Vec<str> { hemo.Policy.keys(Transfers {}, e, m) }
+    fn react(_p: Self, e: Event, m: hemo.Meta) -> Vec<hemo.Step<Command>> { hemo.Policy.react(Transfers {}, e, m) }
+}
+
+@derive(Copy)
+priv struct CarelessAccount {}
+
+const CARELESS: hemo.Of<CarelessAccount, State, Command, Event, Rejection> = hemo.Of<CarelessAccount, State, Command, Event, Rejection> { it: CarelessAccount {} }
+
+impl hemo.Aggregate<State, Command, Event, Rejection> for CarelessAccount {
+    fn kind(_a: Self) -> str { "account" }
+    fn initial(_a: Self) -> State { hemo.Aggregate.initial(Account {}) }
+    fn key_of(_a: Self, c: Command) -> str { hemo.Aggregate.key_of(Account {}, c) }
+    fn decide(_a: Self, s: State, c: Command, ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> { hemo.Aggregate.decide(Account {}, s, c, ctx) }
+    fn evolve(_a: Self, s: State, e: Event, m: hemo.Meta) -> State { hemo.Aggregate.evolve(Account {}, s, e, m) }
+}
+
+impl hemo.Subscribers<Command, Event> for CarelessAccount { fn wire(_a: Self, mut w: hemo.Wire<Command, Event>) { w.policy(Careless {}, CARELESS) } }
+
+@derive(Copy)
+priv struct CarelessModel {}
+
+impl hemo.Model for CarelessModel { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(CARELESS) } }
+
+test "transfers lose nothing while workers die" {
+    let all: Vec<(str, str)> = []
+    for c in [
+        Command.Open { id: "a" }, Command.Deposit { id: "a", amount: 10 }, Command.Open { id: "b" },
+        Command.Transfer { id: "a", to: "b", amount: 3 }, Command.Transfer { id: "a", to: "nobody", amount: 4 }, Command.Transfer { id: "b", to: "a", amount: 1 },
+    ] { all.push(("account", std.json.encode<Command>(c))) }
+    let caught: u64 = 0
+    for seed in 0..60 {
+        provide { std.sys.Clock.Test, hemo.EventStore.Memory } { assert hemo.simulate(Accounts {}, IfFunded { deposited: 10 }, all, seed, { ms => std.sys.Clock.Test.advance(std.time.millis(ms)) })? == .None }
+        provide { std.sys.Clock.Test, hemo.EventStore.Memory } { if hemo.simulate(CarelessModel {}, IfFunded { deposited: 10 }, all, seed, { ms => std.sys.Clock.Test.advance(std.time.millis(ms)) })? is .Some(_) { caught += 1 } }
+    }
+    assert caught > 10
+}
+
+/// `NothingLost`, for runs in which the deposit itself may have been refused.
+@derive(Copy)
+priv struct IfFunded { deposited: u64 }
+
+impl hemo.Relation for IfFunded {
+    fn broken(r: Self, w: hemo.World) -> Option<str> {
+        for x in w.all(ACCOUNT) { if x.0 == "a" && x.1.funded { return hemo.Relation.broken(NothingLost { deposited: r.deposited }, w) } }
+        .None
+    }
+}

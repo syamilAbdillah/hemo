@@ -1,0 +1,56 @@
+namespace web
+
+priv struct Anyone {}
+
+impl Access for Anyone {
+    fn may_read(_a: Self, _who: Who, _view: str, _key: Option<str>) -> bool { true }
+    fn may_read_events(_a: Self, _who: Who, _kind: str, _id: str) -> bool { true }
+}
+
+priv fn watch(view: str, key: str, at: u64, until_ms: u64) -> Watch { Watch { view: view.clone(), key: key.clone(), at, caught_up: false, until_ms, next_ns: 0, ping_ns: 0 } }
+
+/// One look, after a second has passed.
+priv fn look(mut w: Watch) -> (str, http.PullStep) needs { hemo.EventStore, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let step = follow(mut w, mut out)
+    (std.text.from_utf8_lossy(out.view_of()), step)
+}
+
+test "watching gives what is new, once, and starts after what the client has" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        let _ = hemo.install(shop.Bank {})?
+        let _ = hemo.send(account.ACCOUNT, "1", account.Command.Open { id: "a" })
+        let _ = hemo.send(account.ACCOUNT, "2", account.Command.Deposit { id: "a", amount: 5 })
+        hemo.drain(shop.Bank {})?
+        let forever = std.i64.MAX.to_u64()
+
+        let w = watch("", "account/a", 0, forever)
+        let (all, step) = look(mut w)
+        assert step == .More && all.contains("id: 1\n") && all.contains("id: 2\n") && all.contains("event: caught_up\ndata: 2")
+        assert look(mut w) == ("", http.PullStep.Wait)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert look(mut w) == ("", http.PullStep.Wait)
+        let _ = hemo.send(account.ACCOUNT, "3", account.Command.Deposit { id: "a", amount: 6 })
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let (more, _) = look(mut w)
+        assert more.contains("id: 3\n") && !more.contains("id: 2\n") && !more.contains("caught_up")
+        std.sys.Clock.Test.advance(std.time.seconds(20))
+        assert look(mut w).0 == ": ping\n\n"
+
+        let later = watch("", "account/a", 2, forever)
+        let (rest, _) = look(mut later)
+        assert !rest.contains("id: 2\n") && rest.contains("id: 3\n")
+
+        let v = watch("summaries", "a", 0, forever)
+        let (first, _) = look(mut v)
+        assert first.contains("event: state") && first.contains("total_in")
+        hemo.drain(shop.Bank {})?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert look(mut v).0.contains("\\\"total_in\\\":11")
+        // The session ends while someone is watching.
+        let brief = watch("summaries", "a", 0, std.sys.Clock.wall().ns.to_u64() / 1_000_000 + 500)
+        assert look(mut brief).1 == .More
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert look(mut brief).1 == .Done
+    }
+}

@@ -1,0 +1,280 @@
+/// The platform side: the guarantees a Durable Object gives.
+///
+/// Delivery is at least once. `commit` records who must see each event together with the event, and
+/// only `ack` removes that record. A consumer that dies in between is sent the event again.
+namespace hemo
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// Someone else committed first, or took over the lease.
+    Conflict
+    /// A consumer is installed that this process does not know, so its events would be lost.
+    Outdated(str)
+    /// Stored JSON does not match the domain types.
+    Corrupt(str)
+    /// A mistake in the program, such as a consumer name used twice.
+    Invalid(str)
+    Backend(str)
+}
+
+/// One instance after a command.
+@derive(Eq, Show, std.Json)
+pub struct Recorded {
+    pub stream: str
+    pub version: u64
+    /// How many events the command added; they are the last ones up to `version`.
+    pub count: u64 = 0
+}
+
+/// Where a command's events are, not a copy of them, so that history can be rewritten.
+@derive(Eq, Show, std.Json)
+pub struct Receipt {
+    /// A digest of the command.
+    pub command: str
+    /// Empty for a rejection.
+    pub recorded: Vec<Recorded>
+    /// Kept as they are when history is rewritten: no personal data in rejections and replies.
+    pub rejected: Option<str>
+    pub reply: Option<str>
+}
+
+/// The version of the first instance after the command, or 0 for a rejection.
+pub fn Receipt.version(r: Receipt) -> u64 { if r.recorded.len() > 0 { r.recorded[0].version } else { 0 } }
+
+@derive(Eq, Show)
+pub struct Instance { pub version: u64, pub state_version: u64, pub state: Option<str> }
+
+@derive(Eq, Show)
+pub struct Loaded { pub instances: Vec<Instance>, pub receipt: Option<Receipt>, pub now_ms: u64 }
+
+/// One stored event.
+@derive(Eq, Show)
+pub struct Entry { pub meta: Meta, pub event: str }
+
+pub struct Part {
+    pub kind: str
+    pub stream: str
+    /// The version `decide` saw.
+    pub expected: u64
+    pub state_version: u64
+    pub state: str
+    /// Numbered from `expected + 1`.
+    pub entries: Vec<Entry>
+    /// Who must see each event; same length and order as `entries`.
+    pub routes: Vec<Vec<Route>>
+}
+
+/// Every consumer the sender knows for `kind`.
+pub struct Known { pub kind: str, pub consumers: Vec<str> }
+
+pub struct Commit {
+    /// Where the receipt is kept: `stream` and `command_id` together name it.
+    pub stream: str
+    pub command_id: str
+    pub receipt: Option<Receipt>
+    pub known: Vec<Known>
+    /// Sorted by stream, so that commits never lock instances in opposite orders.
+    pub parts: Vec<Part>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Change {
+    New
+    /// The event was delivered before and now reads differently. Only taps get this.
+    Rewritten
+    /// The event was delivered before and is gone; `event` is empty. Only taps get this.
+    Removed
+    /// For a view that is folded again.
+    Replayed
+}
+
+@derive(Eq, Show)
+pub struct Delivery { pub id: u64, pub change: Change, pub meta: Meta, pub event: str }
+
+/// The oldest deliveries of one key, leased to one worker.
+@derive(Eq, Show)
+pub struct Batch {
+    pub consumer: str
+    pub key: str
+    /// Different for every claim ever made, so a worker that lost its lease cannot `ack`.
+    pub lease: u64
+    /// Claims since the last `ack`, this one included.
+    pub attempts: u64
+    pub state: Option<str>
+    pub items: Vec<Delivery>
+}
+
+@derive(Copy)
+pub struct ClaimOptions {
+    pub limit: u64 = 100
+    /// After this long without an `ack`, anyone may claim the key.
+    pub lease_ms: u64 = 30_000
+    /// Keys claimed this often without an `ack` are left alone.
+    pub claims: u64 = 10
+    /// Only keys with `limit` waiting deliveries, or one that has waited this long.
+    pub wait_ms: u64 = 0
+}
+
+/// The state of one view key. `revision` changes whenever the state may have.
+@derive(Eq, Show, std.Json)
+pub struct Snapshot { pub key: str, pub revision: u64, pub state: str }
+
+/// A scheduled command that is due, leased to one worker.
+@derive(Eq, Show)
+pub struct Due {
+    /// The aggregate kind it is for.
+    pub kind: str
+    pub id: str
+    pub due_ms: u64
+    pub command: str
+    pub root: str
+    pub lease: u64
+    pub attempts: u64
+}
+
+/// The id the command is sent with: another one each time the timer is armed anew.
+pub fn Due.command_id(d: Due) -> str { "${d.id}@${d.due_ms}" }
+
+/// Events to fold again into one key of a view, by stream and number.
+pub struct Refold { pub consumer: str, pub key: str, pub seqs: Vec<u64> }
+
+/// New history for one stream. The version goes up by one, so that nobody who read the old history
+/// can still commit.
+pub struct Replace {
+    pub kind: str
+    pub stream: str
+    pub expected: u64
+    pub state_version: u64
+    pub state: str
+    /// Events to remove, by number.
+    pub remove: Vec<u64>
+    /// Events to put in place of what has their number, or in a gap.
+    pub put: Vec<Entry>
+    /// Changed events to send to taps.
+    pub notify: Vec<(u64, Change, Route)>
+    /// Views with `one_stream_per_key`. Their keys that this stream ever fed go away, whether or not
+    /// the events are still there, unless `refold` names them.
+    pub own: Vec<str>
+    /// Keys of those views to fold again.
+    pub refold: Vec<Refold>
+    /// Views to empty. They stay closed until they are refilled.
+    pub wipe: Vec<str>
+    /// Also remove the receipts kept with the stream.
+    pub forget: bool
+    /// Change nothing while one of these consumers has yet to handle an event that would change.
+    pub after: Vec<str>
+}
+
+/// Something that was done, for whoever measures.
+@derive(Eq, Show)
+pub struct Note {
+    /// `command`, `view`, `policy`, `tap`, `timer` or `rewrite`.
+    pub what: str
+    pub name: str
+    pub outcome: str
+    /// Events recorded or handled.
+    pub events: u64
+    /// From `started`.
+    pub since: u64
+    pub command_id: str
+    pub root: str
+}
+
+/// How far behind one consumer, or the scheduled commands of one kind, is.
+@derive(Eq, Show, std.Json)
+pub struct Lag {
+    pub name: str
+    /// False while its history is still being filled in.
+    pub ready: bool
+    pub waiting: u64
+    /// Keys or timers given up on until someone revives them.
+    pub parked: u64
+    pub oldest_s: u64
+    pub error: Option<str>
+}
+
+/// What `register` found.
+@derive(Copy, Eq, Show)
+pub enum Installed {
+    Open
+    /// Waiting for `refill` and `open`.
+    New
+    /// Wiped: waiting for the same, but its events were handled before.
+    Wiped
+}
+
+pub service EventStore {
+    /// The instances, and the receipt kept with the first, from one snapshot.
+    fn load(streams: Vec<str>, command_id: str) -> Loaded fails { StoreError };
+    /// Events with `after < seq <= upto`, oldest first, at most `limit`. Numbers can have gaps.
+    fn history(stream: str, after: u64, upto: u64, limit: u64) -> Vec<Entry> fails { StoreError };
+    /// Events, states, receipt and deliveries, all or nothing. `Conflict` if any `expected` is stale.
+    fn commit(c: Commit) -> () fails { StoreError };
+
+    /// Leases one key with waiting deliveries.
+    fn claim(consumer: str, o: ClaimOptions) -> Option<Batch> fails { StoreError };
+    /// Removes `count` items starting at `from`, saves `state` and commits `emit`, all or nothing.
+    /// `Conflict` if the lease was lost. With `keep_ms` above zero the lease is renewed, otherwise it
+    /// ends.
+    fn ack(b: Batch, from: u64, count: u64, state: Option<str>, keep_ms: u64, emit: Option<Commit>) -> () fails { StoreError };
+    /// Ends the lease without removing anything. The key can be claimed again after `delay_ms`.
+    fn nack(b: Batch, why: str, delay_ms: u64) -> () fails { StoreError };
+    /// Lets a parked key be claimed again. False if there is no such key.
+    fn revive(consumer: str, key: str) -> bool fails { StoreError };
+    /// The state a consumer saved for one key.
+    fn read(consumer: str, key: str) -> Option<Snapshot> fails { StoreError };
+    /// Keys in order, with their states.
+    fn list(consumer: str, o: ListOptions) -> Vec<Snapshot> fails { StoreError };
+    /// Whether an installed consumer has handled a stream up to `version`, to read your own writes.
+    fn seen(consumer: str, stream: str, version: u64) -> bool fails { StoreError };
+
+    /// Stores a command to send at `at_ms`, replacing one with the same `id` that is still waiting.
+    /// One that was sent or cancelled is armed again only for a later moment than before, so a
+    /// repeated call does nothing. True if something changed.
+    fn schedule(kind: str, id: str, command: str, at_ms: u64, root: str) -> bool fails { StoreError };
+    /// False if the command was already finished or cancelled, or never scheduled.
+    fn unschedule(kind: str, id: str) -> bool fails { StoreError };
+    fn claim_due(kind: str, lease_ms: u64, claims: u64) -> Option<Due> fails { StoreError };
+    /// The command was decided. `Conflict` if the lease was lost.
+    fn finish(d: Due) -> () fails { StoreError };
+    /// Tries again after `delay_ms`. `Conflict` if the lease was lost.
+    fn postpone(d: Due, why: str, delay_ms: u64) -> () fails { StoreError };
+    fn revive_timer(kind: str, id: str) -> bool fails { StoreError };
+
+    /// Starts recording deliveries for a consumer, which cannot claim them until `open`. Every commit
+    /// that does not know the consumer is finished when this returns.
+    fn register(kind: str, consumer: str) -> Installed fails { StoreError };
+    /// The first stream of `kind` after `after`, by name, with its version.
+    fn next_stream(kind: str, after: str) -> Option<Recorded> fails { StoreError };
+    /// Replaces the consumer's deliveries for events up to `upto` with `keys`. Later deliveries stay,
+    /// after these. `Conflict` if the consumer is open.
+    fn refill(kind: str, consumer: str, stream: str, upto: u64, keys: Vec<(u64, str)>, change: Change) -> () fails { StoreError };
+    fn open(kind: str, consumer: str) -> () fails { StoreError };
+    /// Empties a view and closes it, until it is refilled and opened.
+    fn wipe(consumer: str) -> () fails { StoreError };
+    /// Forgets a consumer: its state and everything it had not handled.
+    fn uninstall(consumer: str) -> () fails { StoreError };
+
+    /// Changes history, all or nothing. `Conflict` if `expected` is stale; false if it must wait for
+    /// one of `after`.
+    fn replace(r: Replace) -> bool fails { StoreError };
+
+    /// Keeps `key` for `subject` unless there is one already. Returns the one that is kept, or `None`
+    /// if it was shredded.
+    fn keep_key(subject: str, key: str) -> Option<str> fails { StoreError };
+    fn find_key(subject: str) -> Option<str> fails { StoreError };
+    /// Destroys a key for good. True if there was one.
+    fn shred_key(subject: str) -> bool fails { StoreError };
+
+    fn status() -> Vec<Lag> fails { StoreError };
+    /// Removes some receipts and finished timers older than `days` that no waiting delivery or timer
+    /// can still need. Returns how many; 0 when done.
+    fn prune(days: u64) -> u64 fails { StoreError };
+    /// Returns when something was committed or after `max_ms`. Only a hint: always claim afterwards.
+    fn wait(max_ms: u64) -> () fails { StoreError };
+
+    /// For measuring: a clock reading to put in a `Note`. Zero unless a layer such as
+    /// `EventStore.Observed` measures.
+    fn started() -> u64;
+    fn note(n: Note) -> ();
+}

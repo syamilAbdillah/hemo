@@ -1,0 +1,414 @@
+/// Turns typed aggregates, views and policies into questions about JSON, so that one worker, one
+/// HTTP server and one installer can serve every model. Still pure.
+namespace hemo
+
+/// Everything a program is made of. List each aggregate once; its consumers come with it.
+pub trait Model {
+    fn parts(m: Self, mut p: Parts);
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Gets all history when installed.
+    View
+    /// These get only what is committed after they are installed, as they have effects.
+    Policy
+    Tap
+}
+
+@derive(Eq, Show)
+pub struct Consumer {
+    pub name: str
+    pub role: Role
+    pub retry: Retry
+    /// `View.one_stream_per_key`.
+    pub own: bool
+    /// The aggregate a policy sends to, or the view's own name if it emits.
+    pub target: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct About {
+    pub kind: str
+    pub state_version: u64
+    pub consumers: Vec<Consumer>
+    /// True for a view's own events: nobody can send it commands.
+    pub feed: bool
+}
+
+/// Who gets one event, by consumer and key.
+@derive(Eq, Show, std.Json)
+pub struct Route { pub consumer: str, pub key: str }
+
+@derive(Eq, Show)
+pub enum Act {
+    Send { kind: str, command: str }
+    Schedule { kind: str, id: str, at_ms: u64, command: str }
+    Unschedule { kind: str, id: str }
+}
+
+/// A question to the model. `kind` is an aggregate, or a view that emits.
+pub enum Ask {
+    About
+    Key { kind: str, command: str }
+    /// The state after `entries`, from `state` or from the start.
+    Fold { kind: str, state: Option<str>, entries: Vec<Entry> }
+    Decide { kind: str, state: Option<str>, command: str, ctx: Ctx }
+    /// Who gets each of these events.
+    Routes { kind: str, entries: Vec<Entry> }
+    Project { kind: str, consumer: str, state: Option<str>, items: Vec<Delivery> }
+    React { kind: str, consumer: str, item: Delivery }
+    /// What the policy tells its source about step `index`, which was rejected with `why`, or not.
+    Report { kind: str, consumer: str, item: Delivery, index: u64, why: Option<str> }
+    Plan { query: str, input: str }
+    Answer { query: str, input: str, rows: Vec<Snapshot> }
+}
+
+/// The fields a question does not concern stay empty.
+pub struct Answer {
+    /// False if nothing in the model knows the kind, consumer or query.
+    pub known: bool
+    /// The question cannot be answered: JSON that does not decode, or a broken rule.
+    pub fault: Option<str>
+    pub about: Vec<About>
+    /// A key, a state, or a query's answer.
+    pub text: str
+    pub events: Vec<str>
+    pub rejected: Option<str>
+    /// From `Replies`, for an aggregate listed with `replying`.
+    pub reply: Option<str>
+    pub routes: Vec<Vec<Route>>
+    /// How many items `Project` folded before `fault`.
+    pub done: u64
+    /// Emitted events, each with the item it came from.
+    pub emitted: Vec<(u64, str)>
+    pub acts: Vec<Act>
+    pub commands: Vec<str>
+    pub list: Option<ListOptions>
+}
+
+pub fn Answer.empty() -> Answer {
+    Answer { known: false, fault: .None, about: [], text: "", events: [], rejected: .None, reply: .None, routes: [], done: 0, emitted: [], acts: [], commands: [], list: .None }
+}
+
+pub struct Parts { priv ask: Ask, priv answer: Answer }
+
+/// Asks a whole model.
+pub fn answer<M: Model>(m: M, move ask: Ask) -> Answer {
+    let p = Parts { ask, answer: Answer.empty() }
+    Model.parts(m, mut p)
+    p.answer
+}
+
+pub fn Parts.aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
+    answer_aggregate(h, p.ask, mut p.answer)
+}
+
+/// Like `aggregate`, for one that answers: `send_json`, and so the HTTP API, keeps its reply too.
+pub fn Parts.replying<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json, E: std.Json, R: std.Json, O: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
+    answer_aggregate(h, p.ask, mut p.answer)
+    if p.ask is .Decide { kind, command, ctx, .. } && kind == Aggregate.kind(h.it) && p.answer.fault is .None && p.answer.rejected is .None {
+        let c = std.json.decode<C>(command) ?? return
+        let s = std.json.decode<S>(p.answer.text) ?? return
+        p.answer.reply = .Some(std.json.encode<O>(Replies.reply(h.it, s, c, ctx)))
+    }
+}
+
+/// The events a view emits. Anyone who wants them is named by the view's `Subscribers`.
+pub fn Parts.feed<V: View<S, E> + Emitter<S, E, O> + Subscribers<NoCommand, O>, S, E, O: std.Json>(mut p: Parts, v: V) {
+    let name = View.name(v)
+    let w = wire_for<NoCommand, O>(p.ask, name)
+    Subscribers.wire(v, mut w)
+    if p.ask is .Fold { kind, .. } && kind == name { p.answer.known = true; p.answer.text = "null" }
+    w.finish(mut p.answer, About { kind: name.clone(), state_version: 1, consumers: [], feed: true })
+}
+
+pub fn Parts.query<Q: Query<I, S, O>, V: View<S, E>, E, I: std.Json, S: std.Json, O: std.Json>(mut p: Parts, q: Q, _v: V) {
+    let name = Query.name(q)
+    match p.ask {
+        .Plan { query, input } => {
+            if query != name { return }
+            p.answer.known = true
+            match move (try std.json.decode<I>(input)) {
+                .Ok(i) => { p.answer.list = .Some(Query.plan(q, i)); p.answer.text = View.name(_v) }
+                .Err(_) => { p.answer.fault = .Some("the input does not decode") }
+            }
+        }
+        .Answer { query, input, rows } => {
+            if query != name { return }
+            p.answer.known = true
+            let i = std.json.decode<I>(input) ?? { p.answer.fault = .Some("the input does not decode"); return }
+            let typed: Vec<Row<S>> = []
+            for r in rows {
+                let s = std.json.decode<S>(r.state) ?? { p.answer.fault = .Some("the state of ${r.key} does not decode"); return }
+                typed.push(Row { key: r.key.clone(), revision: r.revision, state: move s })
+            }
+            p.answer.text = std.json.encode<O>(Query.answer(q, i, typed))
+        }
+        _ => (),
+    }
+}
+
+/// Asks one aggregate. Commands sent with a typed handle and through a model both end up here.
+pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, ask: Ask, mut out: Answer) {
+    let me = Aggregate.kind(h.it)
+    match ask {
+        .Key { kind, command } => {
+            if kind != me { return }
+            out.known = true
+            match move (try std.json.decode<C>(command)) {
+                .Ok(c) => { out.text = Aggregate.key_of(h.it, c) }
+                .Err(_) => { out.fault = .Some("the command does not decode") }
+            }
+        }
+        .Fold { kind, state, entries } => {
+            if kind != me { return }
+            out.known = true
+            let s = state_from<A, S, C, E, R>(h, state) ?? { out.fault = .Some("the saved state does not decode"); return }
+            for x in entries {
+                let e = std.json.decode<E>(x.event) ?? { out.fault = .Some("event does not decode: ${x.meta.stream} ${x.meta.seq}"); return }
+                s = Aggregate.evolve(h.it, s, e, x.meta)
+            }
+            if entries.len() > 0 && Aggregate.invariant(h.it, s) is .Some(why) { out.rejected = .Some(why.clone()) }
+            out.text = std.json.encode<S>(s)
+        }
+        .Decide { kind, state, command, ctx } => {
+            if kind != me { return }
+            out.known = true
+            let s = state_from<A, S, C, E, R>(h, state) ?? { out.fault = .Some("the saved state does not decode"); return }
+            let c = std.json.decode<C>(command) ?? { out.fault = .Some("the command does not decode"); return }
+            match move Aggregate.decide(h.it, s, c, ctx) {
+                .Err(why) => { out.rejected = .Some(std.json.encode<R>(why)); out.text = std.json.encode<S>(s) }
+                .Ok(events) => advance(h, s, events, ctx, mut out),
+            }
+        }
+        .Plan { .. } | .Answer { .. } => (),
+        _ => {
+            let w = wire_for<C, E>(ask, me)
+            Subscribers.wire(h.it, mut w)
+            w.finish(mut out, About { kind: move me, state_version: Aggregate.state_version(h.it), consumers: [], feed: false })
+        }
+    }
+}
+
+priv fn state_from<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(h: Of<A, S, C, E, R>, state: Option<str>) -> Option<S> {
+    match state {
+        .None => .Some(Aggregate.initial(h.it)),
+        .Some(json) => (try std.json.decode<S>(json)).ok(),
+    }
+}
+
+/// Folds events that are about to be recorded, and checks the rules.
+priv fn advance<A: Aggregate<S, C, E, R>, S: std.Json, C, E: std.Json, R>(h: Of<A, S, C, E, R>, before: S, events: Vec<E>, ctx: Ctx, mut out: Answer) {
+    // A copy by way of the codec: `S` has no other.
+    let s = std.json.decode<S>(std.json.encode<S>(before)) ?? { out.fault = .Some("the state does not survive JSON"); return }
+    for i in 0..events.len() {
+        s = Aggregate.evolve(h.it, s, events[i], meta_for(ctx, i, ctx.command_id))
+        out.events.push(std.json.encode<E>(events[i]))
+    }
+    if events.len() > 0 {
+        if Aggregate.invariant(h.it, s) is .Some(why) { out.fault = .Some("${ctx.stream} would break a rule: $why") }
+        if Aggregate.transition(h.it, before, s) is .Some(why) { out.fault = .Some("${ctx.stream} would break a rule: $why") }
+    }
+    out.text = std.json.encode<S>(s)
+}
+
+priv fn meta_for(ctx: Ctx, i: u64, root: str) -> Meta {
+    Meta { stream: ctx.stream.clone(), seq: ctx.version + i + 1, at_ms: ctx.now_ms, command_id: ctx.command_id.clone(), actor: ctx.actor.clone(), root: root.clone() }
+}
+
+/// What a command would do to a state, without a store. For showing a result before it is confirmed.
+/// `ctx.now_ms` and `ctx.version` are guesses, so rules about time may come out otherwise.
+pub fn predict<A: Aggregate<S, C, E, R>, S, C, E, R>(h: Of<A, S, C, E, R>, move s: S, c: C, ctx: Ctx) -> Result<S, R> {
+    match move Aggregate.decide(h.it, s, c, ctx) {
+        .Err(why) => .Err(move why),
+        .Ok(events) => {
+            for i in 0..events.len() { s = Aggregate.evolve(h.it, s, events[i], meta_for(ctx, i, ctx.command_id)) }
+            .Ok(move s)
+        }
+    }
+}
+
+/// Collects one source's consumers, and lets the one that is asked answer.
+pub struct Wire<C, E> {
+    priv kind: str
+    /// Decoded once for all consumers. Empty when the question is not about events.
+    priv events: Vec<E>
+    priv metas: Vec<Meta>
+    priv job: Job
+    priv consumers: Vec<Consumer>
+    priv routes: Vec<Vec<Route>>
+    priv out: Answer
+}
+
+priv enum Job {
+    None
+    About
+    Routes
+    Project { consumer: str, state: Option<str>, replayed: Vec<bool> }
+    React { consumer: str }
+    Report { consumer: str, index: u64, why: Option<str> }
+}
+
+priv fn wire_for<C, E: std.Json>(ask: Ask, me: str) -> Wire<C, E> {
+    let w = Wire<C, E> { kind: me.clone(), events: [], metas: [], job: .None, consumers: [], routes: [], out: Answer.empty() }
+    match ask {
+        .About => { w.job = .About }
+        .Routes { kind, entries } => {
+            if kind != me { return w }
+            w.job = .Routes
+            w.out.known = true
+            for x in entries {
+                if !w.add(x.event, x.meta) { break }
+                w.routes.push([])
+            }
+        }
+        .Project { kind, consumer, state, items } => {
+            if kind != me { return w }
+            let replayed: Vec<bool> = []
+            for d in items {
+                if !w.add(d.event, d.meta) { break }
+                replayed.push(d.change == .Replayed)
+            }
+            w.job = .Project { consumer: consumer.clone(), state: state.clone(), replayed: move replayed }
+        }
+        .React { kind, consumer, item } => {
+            if kind != me { return w }
+            if w.add(item.event, item.meta) { w.job = .React { consumer: consumer.clone() } } else { w.out.known = true }
+        }
+        .Report { kind, consumer, item, index, why } => {
+            if kind != me { return w }
+            if w.add(item.event, item.meta) { w.job = .Report { consumer: consumer.clone(), index, why: why.clone() } } else { w.out.known = true }
+        }
+        _ => (),
+    }
+    w
+}
+
+priv fn Wire.add<C, E: std.Json>(mut w: Wire<C, E>, event: str, m: Meta) -> bool {
+    match move (try std.json.decode<E>(event)) {
+        .Ok(e) => { w.events.push(move e); w.metas.push(m.clone()); true }
+        .Err(_) => { w.out.fault = .Some("event does not decode: ${m.stream} ${m.seq}"); false }
+    }
+}
+
+priv fn Wire.finish<C, E>(move w: Wire<C, E>, mut out: Answer, move about: About) {
+    let Wire { job, consumers, routes, out: mine, .. } = move w
+    match job {
+        .None => { if mine.known { out = move mine } }
+        .About => { about.consumers = move consumers; out.about.push(move about) }
+        .Routes => { out = move mine; out.routes = move routes }
+        _ => { if mine.known { out = move mine } }
+    }
+}
+
+/// A read model of this source.
+pub fn Wire.view<V: View<S, E>, S: std.Json, C, E>(mut w: Wire<C, E>, v: V) {
+    let name = View.name(v)
+    match w.job {
+        .About => w.consumers.push(Consumer { name: move name, role: .View, retry: Retry {}, own: View.one_stream_per_key(v), target: .None }),
+        .Routes => route_view(mut w, v, name),
+        .Project { consumer, state, .. } => {
+            if consumer != name { return }
+            w.out.known = true
+            let s: S = view_state<V, S, E>(v, state) ?? { w.out.fault = .Some("the saved view state does not decode"); return }
+            for i in 0..w.events.len() { s = View.evolve(v, s, w.events[i], w.metas[i]) }
+            w.out.done = w.events.len()
+            w.out.text = std.json.encode<S>(s)
+        }
+        _ => (),
+    }
+}
+
+/// A read model that also records events of its own. List it in the model with `feed` too.
+pub fn Wire.emitting_view<V: View<S, E> + Emitter<S, E, O>, S: std.Json, O: std.Json, C, E>(mut w: Wire<C, E>, v: V) {
+    let name = View.name(v)
+    match w.job {
+        .About => w.consumers.push(Consumer { name: name.clone(), role: .View, retry: Retry {}, own: View.one_stream_per_key(v), target: .Some(move name) }),
+        .Routes => route_view(mut w, v, name),
+        .Project { consumer, state, replayed } => {
+            if consumer != name { return }
+            w.out.known = true
+            let s: S = view_state<V, S, E>(v, state) ?? { w.out.fault = .Some("the saved view state does not decode"); return }
+            for i in 0..w.events.len() {
+                let next = View.evolve(v, s, w.events[i], w.metas[i])
+                // Folded before, so its events are already out.
+                if !replayed[i] { for o in Emitter.emit(v, s, next, w.events[i], w.metas[i]) { w.out.emitted.push((i, std.json.encode<O>(o))) } }
+                s = move next
+            }
+            w.out.done = w.events.len()
+            w.out.text = std.json.encode<S>(s)
+        }
+        _ => (),
+    }
+}
+
+priv fn route_view<V: View<S, E>, S, C, E>(mut w: Wire<C, E>, v: V, name: str) {
+    for i in 0..w.events.len() {
+        for key in View.keys(v, w.events[i], w.metas[i]) { w.routes[i].push(Route { consumer: name.clone(), key: key.clone() }) }
+    }
+}
+
+priv fn view_state<V: View<S, E>, S: std.Json, E>(v: V, state: Option<str>) -> Option<S> {
+    match state {
+        .None => .Some(View.initial(v)),
+        .Some(json) => (try std.json.decode<S>(json)).ok(),
+    }
+}
+
+/// A policy on this source whose commands go to `target`.
+pub fn Wire.policy<P: Policy<E, D, Q, C>, A: Aggregate<S, D, T, Q>, S, D: std.Json, T, Q: std.Json, C: std.Json, E>(mut w: Wire<C, E>, p: P, target: Of<A, S, D, T, Q>) {
+    let name = Policy.name(p)
+    let to = Aggregate.kind(target.it)
+    match w.job {
+        .About => w.consumers.push(Consumer { name: move name, role: .Policy, retry: Policy.retry(p), own: false, target: .Some(move to) }),
+        .Routes => {
+            for i in 0..w.events.len() {
+                for key in Policy.keys(p, w.events[i], w.metas[i]) { w.routes[i].push(Route { consumer: name.clone(), key: key.clone() }) }
+            }
+        }
+        .React { consumer } => {
+            if consumer != name { return }
+            w.out.known = true
+            for step in Policy.react(p, w.events[0], w.metas[0]) {
+                w.out.acts.push(match step {
+                    .Send(c) => .Send { kind: to.clone(), command: std.json.encode<D>(c) },
+                    .After { id, delay_ms, command } => .Schedule { kind: to.clone(), id: "$name:$id", at_ms: w.metas[0].at_ms + delay_ms, command: std.json.encode<D>(command) },
+                    .Cancel(id) => .Unschedule { kind: to.clone(), id: "$name:$id" },
+                })
+            }
+        }
+        .Report { consumer, index, why } => {
+            if consumer != name { return }
+            w.out.known = true
+            let steps = Policy.react(p, w.events[0], w.metas[0])
+            if index >= steps.len() { return }
+            let .Send(c) = steps[index] else { return }
+            let back = match why {
+                .None => Policy.accepted(p, w.events[0], w.metas[0], c),
+                .Some(json) => match move (try std.json.decode<Q>(json)) {
+                    .Ok(q) => Policy.rejected(p, w.events[0], w.metas[0], c, q),
+                    .Err(_) => { w.out.fault = .Some("the rejection does not decode"); return }
+                },
+            }
+            for b in back { w.out.commands.push(std.json.encode<C>(b)) }
+        }
+        _ => (),
+    }
+}
+
+/// Every event of this source, for `consume`: effects outside the database. Keyed by stream.
+pub fn Wire.tap<C, E>(mut w: Wire<C, E>, name: str) { w.tap_if(name) { _e, _m => true } }
+
+/// Like `tap`, for some of the events.
+pub fn Wire.tap_if<C, E>(mut w: Wire<C, E>, name: str, wanted: (E, Meta) -> bool) {
+    match w.job {
+        .About => w.consumers.push(Consumer { name: name.clone(), role: .Tap, retry: Retry {}, own: false, target: .None }),
+        .Routes => {
+            for i in 0..w.events.len() {
+                if wanted(w.events[i], w.metas[i]) { w.routes[i].push(Route { consumer: name.clone(), key: w.metas[i].stream.clone() }) }
+            }
+        }
+        _ => (),
+    }
+}

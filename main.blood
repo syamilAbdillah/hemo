@@ -1,0 +1,238 @@
+/// The example as a program. Reads DATABASE_URL.
+///
+/// CMD is the command id: sending the same one twice is safe.
+/// `worker` appends one line per account event to the file AUDIT_LOG, as an example of an outside
+/// effect. It stops cleanly on SIGTERM or SIGINT.
+/// AUDIT_DELAY_MS (default 0) holds back each acknowledgement, to test a crash after the effect.
+/// LEASE_MS (default 30000) is how long a dead worker's events wait before another takes them.
+/// TRACES names a file that gets one OTLP/JSON span per line. Empty: none.
+/// TOKEN_SECRET signs the sessions of `serve`; make one with `token`.
+namespace domain
+
+@derive(Copy)
+priv struct Usage {}
+
+const USAGE: str = """
+    usage: domain VERB
+      migrate                         create or upgrade the tables
+      install                         install new consumers, after every process runs this version
+      uninstall CONSUMER              forget a consumer and what it had not handled
+      worker                          run views, policies, sagas and scheduled commands
+      serve PORT                      answer HTTP on this machine, see web/web.blood
+      token ID HOURS [ROLE..]         a session for serve; the role teller may do anything
+      status                          one line per consumer; exit status 1 if anything is parked
+      revive CONSUMER KEY             retry a parked key
+      revive-timer KIND ID            retry a parked scheduled command
+      prune DAYS                      remove old receipts and finished timers
+      rebuild VIEW                    fold a view again from all history
+      rename FROM TO                  change an account's name inside other accounts' events
+      erase ID                        remove an account and its history
+      compact MORE_THAN               put a summary in place of longer account histories
+      bench ACCOUNTS COMMANDS         measure deposits
+      open ID CMD                     deposit ID CMD N        withdraw ID CMD N
+      transfer ID CMD N TO            move ID CMD N TO        later ID CMD N AT_MS
+      order ID CMD N ACCOUNT          show ID                 total
+      trip ID A B N                   confirm ID WHO          trip-status ID
+    """
+
+priv struct Settings { audit: str, delay_ms: u64, work: hemo.WorkOptions }
+
+priv fn audit(path: str, d: hemo.Delivery) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${d.meta.stream} ${d.meta.seq}\n")?
+        .Ok(())
+    } catch { std.sys.IoError { .. } => .Err("cannot write the audit log") }
+}
+
+/// Works until asked to stop or the store fails.
+priv fn work(s: Settings, stop: std.sys.SignalWatcher) -> () needs { hemo.EventStore, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { hemo.StoreError } {
+    while !stopping(stop) {
+        let a = hemo.turn(shop.Bank {}, s.work)?
+        let b = hemo.run_saga<shop.Trip, str>(shop.TRIP, s.work, { mut f, t => shop.trip(mut f, t) })?
+        let c = hemo.consume(account.AUDIT, s.work, { _key, d => {
+            let done = audit(s.audit, d)
+            if s.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(s.delay_ms.to_i64())) }
+            done
+        } })?
+        if !a && !b && !c { hemo.EventStore.wait(1000)? }
+    }
+}
+
+priv fn stopping(stop: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { (std.sys.Signals.try_recv(stop) ?? .None) is .Some(_) }
+
+priv fn reply<R: std.Json>(r: Result<hemo.Receipt, hemo.SendError<R>>) -> (str, u8) {
+    match r {
+        .Ok(receipt) => ("ok version ${receipt.version()}", 0),
+        .Err(e) => (hemo.send_failure<R>(e), 1),
+    }
+}
+
+priv fn bench(accounts: u64, commands: u64) -> str needs { hemo.EventStore, std.sys.Clock } {
+    let run = std.sys.Clock.wall().ns
+    for a in 0..accounts { let _ = hemo.send(account.ACCOUNT, "open", account.Command.Open { id: "bench-$run-$a" }) }
+    let start = std.sys.Clock.now()
+    let failed: u64 = 0
+    for i in 0..commands {
+        let id = "bench-$run-${i % accounts}"
+        if hemo.send(account.ACCOUNT, "d$i", account.Command.Deposit { id, amount: 1 }) is .Err(_) { failed += 1 }
+    }
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    "ok $commands commands in $ms ms, $failed failed"
+}
+
+priv fn run(args: Vec<str>) -> (str, u8) needs { hemo.EventStore, std.sys.Clock } fails { Usage, hemo.StoreError, std.Malformed, std.Overflow, std.NotFound } {
+    let verb = args.get(0)?
+    if verb == "total" { return (shown("totals", "all")?, 0) }
+    if verb == "install" { return ("ok installed ${std.text.join(hemo.install(shop.Bank {})?, " ")}", 0) }
+    if verb == "status" {
+        let out: Vec<str> = []
+        let parked = false
+        for lag in hemo.EventStore.status()? {
+            out.push(std.json.encode<hemo.Lag>(lag))
+            if lag.parked > 0 { parked = true }
+        }
+        return (std.text.join(out, "\n"), if parked { 1 } else { 0 })
+    }
+    let id = args.get(1)?
+    if verb == "show" { return (shown("summaries", id)?, 0) }
+    if verb == "rebuild" { hemo.rebuild(shop.Bank {}, id)?; return ("ok rebuilt", 0) }
+    if verb == "erase" { return ("ok erased ${hemo.erase(shop.Bank {}, "account", id)?} events", 0) }
+    // What is archived here is nothing: a real program writes it to cheaper storage first.
+    if verb == "compact" { return ("ok compacted ${hemo.compact_all(account.ACCOUNT, account.Balances {}, std.num.parse_u64(id)?, { _old => .Ok(()) })?} accounts", 0) }
+    if verb == "trip-status" {
+        return (match hemo.saga_status<str>(shop.TRIP, id)? { .NotStarted => "not started", .Running => "running", .Undoing(why) => "undoing: $why", .Failed(why) => "failed: $why", .Done(out) => "done: $out" }, 0)
+    }
+    if verb == "uninstall" { hemo.EventStore.uninstall(id)?; return ("ok uninstalled", 0) }
+    if verb == "prune" {
+        let days = std.num.parse_u64(id)?
+        let total: u64 = 0
+        while true {
+            let n = hemo.EventStore.prune(days)?
+            if n == 0 { break }
+            total += n
+        }
+        return ("ok removed $total", 0)
+    }
+    let command_id = args.get(2)?
+    if verb == "rename" { return ("ok changed ${hemo.rewrite(shop.Bank {}, "account", .All, account.Rename { from: id, to: command_id })?} events", 0) }
+    if verb == "confirm" { return plain(hemo.signal(shop.TRIP, id, "confirm", command_id)) }
+    if verb == "bench" { return (bench(std.num.parse_u64(id)?, std.num.parse_u64(command_id)?), 0) }
+    if verb == "revive" { return if hemo.EventStore.revive(id, command_id)? { ("ok revived", 0) } else { ("no such key", 1) } }
+    if verb == "revive-timer" { return if hemo.EventStore.revive_timer(id, command_id)? { ("ok revived", 0) } else { ("no such timer waiting", 1) } }
+    if verb == "open" { return reply<account.Rejection>(hemo.send(account.ACCOUNT, command_id, account.Command.Open { id })) }
+    if verb == "trip" {
+        return plain(hemo.start(shop.TRIP, id, shop.Trip { a: command_id, b: args.get(3)?, each: std.num.parse_u64(args.get(4)?)?, confirm_within_ms: 60_000 }))
+    }
+    let amount = std.num.parse_u64(args.get(3)?)?
+    if verb == "deposit" { return reply<account.Rejection>(hemo.send(account.ACCOUNT, command_id, account.Command.Deposit { id, amount })) }
+    if verb == "withdraw" { return reply<account.Rejection>(hemo.send(account.ACCOUNT, command_id, account.Command.Withdraw { id, amount })) }
+    let last = args.get(4)?
+    if verb == "transfer" { return reply<account.Rejection>(hemo.send(account.ACCOUNT, command_id, account.Command.Transfer { id, amount, to: last })) }
+    if verb == "move" { return reply<account.Rejection>(hemo.send_across(account.Moves {}, account.ACCOUNT, command_id, account.Move { from: id, to: last, amount })) }
+    if verb == "order" { return reply<shop.Rejection>(hemo.send(shop.ORDER, command_id, shop.Command.Place { id, account: last, amount })) }
+    if verb == "later" {
+        // A deposit at a moment, not after a delay, so that sending it twice is safe.
+        let at = std.num.parse_u64(last)?
+        let _ = hemo.schedule(account.ACCOUNT, command_id, account.Command.Deposit { id, amount }, at)?
+        return ("ok scheduled", 0)
+    }
+    fail Usage {}
+}
+
+priv fn plain(r: Result<(), str>) -> (str, u8) { match r { .Ok(_) => ("ok", 0), .Err(why) => (why.clone(), 1) } }
+
+priv fn shown(view: str, key: str) -> str needs { hemo.EventStore } fails { hemo.StoreError } { match hemo.EventStore.read(view, key)? { .Some(s) => s.state.clone(), .None => "nothing yet" } }
+
+/// Answers HTTP until asked to stop. False if it stopped because the store was gone.
+priv fn serve(port: u64, secret: str) -> bool needs { hemo.EventStore, hemo.Metrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: port.to_u16(), tick_ms: .Some(50) })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("listening on 127.0.0.1:${handle.port()}")
+    provide { Site(secret), web.StopWithoutStore, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        try { server.run_on_signals(signals)? } catch { _ => std.sys.Stdio.eprintln("the server cannot go on") }
+    }
+    (try hemo.EventStore.load(["health"], "")) is .Ok(_)
+}
+
+priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    match std.sys.Env.var(name) { .None => fallback, .Some(s) => std.num.parse_u64(s)? }
+}
+
+priv fn pg_failure(e: pg.Error) -> str {
+    match e {
+        .Config(why) => why.clone(),
+        .Closed => "connection closed",
+        .Io(why) | .Protocol(why) | .Auth(why) | .Tls(why) | .Codec(why) | .Unsupported(why) => "postgres: $why",
+        .Server(s) => "postgres: ${std.text.show(s)}",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (out, status) = try {
+            let config = pg.Config.from_url(std.sys.Env.var("DATABASE_URL") ?? "")?
+            if args.len() > 0 && args[0] == "migrate" {
+                hemo.migrate(config)?
+                ("ok migrated", 0u8)
+            } else if args.len() > 2 && args[0] == "token" {
+                let roles: Vec<str> = []
+                for role in args[3..args.len()] { roles.push(role.clone()) }
+                let until_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000 + std.num.parse_u64(args[2])? * 3_600_000
+                (web.sign_token(std.sys.Env.var("TOKEN_SECRET") ?? fail Usage {}, web.Who { id: args[1].clone(), roles: move roles, until_ms }), 0u8)
+            } else if args.len() > 1 && args[0] == "serve" {
+                let secret = std.sys.Env.var("TOKEN_SECRET") ?? ""
+                if secret.len() < 16 { ("TOKEN_SECRET must have at least 16 characters", 2u8) } else {
+                    let port = std.num.parse_u64(args[1])?
+                    let traces = std.sys.Env.var("TRACES") ?? ""
+                    let clean = provide { hemo.EventStore.Postgres(config), hemo.Metrics.Memory, hemo.EventStore.Observed("domain-web", traces) } { serve(port, secret)? }
+                    if clean { ("ok stopped", 0u8) } else { ("lost the database", 1u8) }
+                }
+            } else if args.len() > 0 && args[0] == "worker" {
+                let s = Settings {
+                    audit: std.sys.Env.var("AUDIT_LOG") ?? "audit.log", delay_ms: number("AUDIT_DELAY_MS", 0)?,
+                    work: hemo.WorkOptions { lease_ms: number("LEASE_MS", 30_000)? },
+                }
+                let traces = std.sys.Env.var("TRACES") ?? ""
+                let stop = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+                defer std.sys.Signals.close(move stop) ?? ()
+                while true {
+                    // Nothing is lost while the database is away: unacknowledged events are still in it.
+                    let why = try {
+                        provide { hemo.EventStore.Postgres(config), hemo.Metrics.Memory, hemo.EventStore.Observed("domain-worker", traces) } { work(s, stop)? }
+                        break
+                    } catch {
+                        hemo.StoreError.Conflict => "store conflict",
+                        hemo.StoreError.Outdated(consumer) => "this process does not know the installed consumer $consumer",
+                        hemo.StoreError.Corrupt(why) => why,
+                        hemo.StoreError.Invalid(why) => why,
+                        hemo.StoreError.Backend(why) => why,
+                        e => pg_failure(e),
+                    }
+                    std.sys.Stdio.eprintln("worker: $why, reconnecting")
+                    if stopping(stop) { break }
+                    std.sys.Clock.sleep(std.time.millis(500))
+                }
+                ("ok stopped", 0u8)
+            } else {
+                provide { hemo.EventStore.Postgres(config) } { run(args)? }
+            }
+        } catch {
+            Usage {} | std.NotFound {} => (USAGE, 2u8),
+            std.Malformed { .. } | std.Overflow { .. } => ("not a number\n$USAGE", 2u8),
+            std.sys.IoError { .. } => ("cannot listen, or watch signals", 1u8),
+            hemo.StoreError.Conflict => ("store conflict", 1u8),
+            hemo.StoreError.Outdated(consumer) => ("this process does not know the installed consumer $consumer", 1u8),
+            hemo.StoreError.Corrupt(why) => ("stored data does not decode: $why", 1u8),
+            hemo.StoreError.Invalid(why) => (why, 1u8),
+            hemo.StoreError.Backend(why) => ("store: $why", 1u8),
+            e => (pg_failure(e), 1u8),
+        }
+        std.sys.Stdio.write_out("$out\n") ?? ()
+        status
+    }
+}

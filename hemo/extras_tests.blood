@@ -1,0 +1,92 @@
+/// The vault, logs, and measuring.
+namespace hemo
+
+const MASTER: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+test "sealed text opens until its subject is shredded" {
+    provide { std.sys.Host, EventStore.Memory } {
+        let master = MasterKey.from_hex(MASTER)?
+        let a = seal(master, "ann", "ann@example.com")?
+        // The same again, so a command can be repeated; but another for someone else.
+        assert seal(master, "ann", "ann@example.com")? == a
+        assert seal(master, "bob", "ann@example.com")?.box != a.box
+        assert !a.box.contains("ann") && open_sealed(master, a)? == .Some("ann@example.com")
+        assert open_sealed(master, seal(master, "ann", "")?)? == .Some("")
+        assert (try open_sealed(master, Sealed { subject: "bob", box: a.box.clone() })) is .Err(.Tampered)
+        let other = MasterKey.from_hex("ff${MASTER[2..64]}")?
+        assert (try open_sealed(other, a)) is .Err(.Tampered)
+        assert (try MasterKey.from_hex("00")) is .Err(.BadKey)
+        // The database alone gives nothing away.
+        assert EventStore.find_key("ann")? is .Some(k) && k.len() > 40
+        assert shred("ann")?
+        assert open_sealed(master, a)? is .None
+        assert (try seal(master, "ann", "again")) is .Err(.Shredded)
+        assert open_sealed(master, seal(master, "bob", "b")?)? == .Some("b")
+    }
+}
+
+@derive(Copy)
+priv struct Chat {}
+
+@derive(Copy)
+priv struct Lengths {}
+
+impl View<u64, str> for Lengths {
+    fn name(_v: Self) -> str { "lengths" }
+    fn initial(_v: Self) -> u64 { 0 }
+    fn keys(_v: Self, _e: str, m: Meta) -> Vec<str> { [m.id()] }
+    fn evolve(_v: Self, s: u64, e: str, _m: Meta) -> u64 { s + e.len() }
+}
+
+impl Logs<str> for Chat {
+    fn name(_l: Self) -> str { "chat" }
+    fn wire(_l: Self, mut w: Wire<Append<str>, str>) { w.view(Lengths {}) }
+}
+
+const CHAT: Of<Log<Chat>, LogState, Append<str>, str, NoRejection> = Of<Log<Chat>, LogState, Append<str>, str, NoRejection> { it: Log<Chat> { it: Chat {} } }
+
+@derive(Copy)
+priv struct Chats {}
+
+impl Model for Chats { fn parts(_m: Self, mut p: Parts) { p.aggregate(CHAT) } }
+
+test "a log appends in order, once per id, and feeds views" {
+    provide { std.sys.Clock.Test, EventStore.Memory } {
+        let _ = install(Chats {})?
+        assert send(CHAT, "1", Append { id: "room", items: ["hi", "there"] }) is .Ok(r) && r.version() == 2
+        assert send(CHAT, "1", Append { id: "room", items: ["hi", "there"] }) is .Ok(r) && r.version() == 2
+        assert send(CHAT, "2", Append { id: "room", items: ["bye"] }) is .Ok(r) && r.version() == 3
+        assert send(CHAT, "3", Append { id: "room", items: ["\u{0}"] }) is .Err(.Invalid(_))
+        // A backslash and then the letters is something else.
+        assert send(CHAT, "4", Append { id: "slash", items: ["\\u0000"] }) is .Ok(_)
+        let got = events(CHAT, "room", 1)?
+        assert got.len() == 2 && got[0].event == "there" && got[1].event == "bye"
+        drain(Chats {})?
+        assert read(Lengths {}, "room")? is .Some(x) && x.state == 10
+        assert state(CHAT, "room")?.state.count == 3
+    }
+}
+
+test "what is done is counted, and traced to the command that started it" {
+    provide { std.sys.Host, EventStore.Memory } {
+        let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let path = "$dir/hemo-traces-${std.sys.Clock.wall().ns}.jsonl"
+        provide { Metrics.Memory, EventStore.Observed("test", path) } {
+            let _ = install(Chats {})?
+            let _ = send(CHAT, "1", Append { id: "room", items: ["hi", "there"] })
+            let _ = send(CHAT, "1", Append { id: "room", items: ["hi", "there"] })
+            drain(Chats {})?
+            let text = metrics()?
+            assert text.contains("hemo_duration_seconds_count{what=\"command\",name=\"chat\",outcome=\"repeated\"} 1")
+            assert text.contains("hemo_duration_seconds_count{what=\"command\",name=\"chat\",outcome=\"ok\"} 1")
+            assert text.contains("hemo_events_total{what=\"command\",name=\"chat\",outcome=\"ok\"} 2")
+            assert text.contains("hemo_events_total{what=\"view\",name=\"lengths\",outcome=\"ok\"} 2")
+            assert text.contains("hemo_waiting{name=\"lengths\"} 0")
+        }
+        let lines = std.sys.Fs.read_text(path)?.split("\n")
+        std.sys.Fs.remove(path)?
+        assert lines.len() == 4 && lines[0].contains("\"name\":\"command chat\"") && lines[2].contains("\"name\":\"view lengths\"")
+        let trace = lines[0].split("\"traceId\":\"")[1][0..32].clone()
+        assert lines[2].contains(trace)
+    }
+}

@@ -1,0 +1,311 @@
+/// The example domain: a bank account that can never go below zero.
+namespace account
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Status { New, Open, Closed }
+
+/// `funded` stays true once money has ever come in. Only an account that never was can close, so a
+/// refund always finds its account open.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct State { pub status: Status, pub funded: bool, pub balance: u64 }
+
+@derive(Eq, Show, std.Json)
+pub enum Command {
+    Open { id: str }
+    Deposit { id: str, amount: u64 }
+    Withdraw { id: str, amount: u64 }
+    /// Takes money out for another account. `Transfers` does the rest.
+    Transfer { id: str, to: str, amount: u64 }
+    Receive { id: str, from: str, amount: u64 }
+    Refund { id: str, amount: u64 }
+    CloseUnfunded { id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Event {
+    Opened { id: str }
+    Deposited { amount: u64 }
+    Withdrew { amount: u64 }
+    Sent { from: str, to: str, amount: u64 }
+    Received { from: str, amount: u64 }
+    Refunded { amount: u64 }
+    ClosedUnfunded
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Rejection {
+    AlreadyOpen
+    NotOpen
+    InvalidAmount
+    Insufficient { balance: u64 }
+    Funded
+}
+
+@derive(Copy)
+pub struct Account {}
+
+pub const ACCOUNT: hemo.Of<Account, State, Command, Event, Rejection> = hemo.Of<Account, State, Command, Event, Rejection> { it: Account {} }
+
+impl hemo.Aggregate<State, Command, Event, Rejection> for Account {
+    fn kind(_a: Self) -> str { "account" }
+    fn initial(_a: Self) -> State { State { status: .New, funded: false, balance: 0 } }
+    fn key_of(_a: Self, c: Command) -> str {
+        match c {
+            .Open { id } => id.clone(),
+            .Deposit { id, .. } => id.clone(),
+            .Withdraw { id, .. } => id.clone(),
+            .Transfer { id, .. } => id.clone(),
+            .Receive { id, .. } => id.clone(),
+            .Refund { id, .. } => id.clone(),
+            .CloseUnfunded { id } => id.clone(),
+        }
+    }
+    fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
+        match c {
+            .Open { id } => if s.status is .New { .Ok([Event.Opened { id: id.clone() }]) } else { .Err(.AlreadyOpen) },
+            _ if !(s.status is .Open) => .Err(.NotOpen),
+            .Deposit { amount, .. } => match no_credit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Deposited { amount }]) },
+            .Receive { from, amount, .. } => match no_credit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Received { from: from.clone(), amount }]) },
+            .Refund { amount, .. } => match no_credit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Refunded { amount }]) },
+            .Withdraw { amount, .. } => match no_debit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Withdrew { amount }]) },
+            .Transfer { id, to, amount } => match no_debit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Sent { from: id.clone(), to: to.clone(), amount }]) },
+            .CloseUnfunded(_) => if s.funded { .Err(.Funded) } else { .Ok([Event.ClosedUnfunded]) },
+        }
+    }
+    fn evolve(_a: Self, s: State, e: Event, _m: hemo.Meta) -> State {
+        match e {
+            .Opened(_) => State { status: .Open, ..s },
+            .Deposited(n) => State { funded: true, balance: s.balance + n, ..s },
+            .Received { amount, .. } => State { funded: true, balance: s.balance + amount, ..s },
+            .Refunded(n) => State { balance: s.balance + n, ..s },
+            .Withdrew(n) => State { balance: s.balance - n, ..s },
+            .Sent { amount, .. } => State { balance: s.balance - amount, ..s },
+            .ClosedUnfunded => State { status: .Closed, ..s },
+        }
+    }
+    fn invariant(_a: Self, s: State) -> Option<str> {
+        if !(s.status is .Open) && (s.funded || s.balance > 0) { .Some("an account that is not open has had money") } else { .None }
+    }
+    fn transition(_a: Self, before: State, after: State) -> Option<str> {
+        if before.status is .Closed && !(after.status is .Closed) { .Some("a closed account opened again") } else { .None }
+    }
+}
+
+/// `hemo.call` answers with the balance after the command.
+impl hemo.Replies<State, Command, u64> for Account {
+    fn reply(_a: Self, s: State, _c: Command, _ctx: hemo.Ctx) -> u64 { s.balance }
+}
+
+priv fn no_credit(s: State, n: u64) -> Option<Rejection> {
+    if n == 0 || n > std.u64.MAX - s.balance { .Some(.InvalidAmount) } else { .None }
+}
+
+priv fn no_debit(s: State, n: u64) -> Option<Rejection> {
+    if n == 0 { .Some(.InvalidAmount) } else if n > s.balance { .Some(.Insufficient { balance: s.balance }) } else { .None }
+}
+
+/// Everyone who must see an account's events.
+impl hemo.Subscribers<Command, Event> for Account {
+    fn wire(_a: Self, mut w: hemo.Wire<Command, Event>) {
+        w.tap(AUDIT)
+        w.view(Summaries {})
+        w.view(Totals {})
+        w.emitting_view(Inflow {})
+        w.policy(Transfers {}, ACCOUNT)
+        w.policy(Unfunded {}, ACCOUNT)
+    }
+}
+
+/// Moves money between two open accounts in one commit. Unlike a `Transfer` it is never in between, but
+/// both accounts must be free at the same moment, so prefer `Transfer` for busy ones.
+@derive(Eq, Show, std.Json)
+pub struct Move { pub from: str, pub to: str, pub amount: u64 }
+
+@derive(Copy)
+pub struct Moves {}
+
+impl hemo.Decision<Move, State, Event, Rejection> for Moves {
+    fn keys(_d: Self, c: Move) -> Vec<str> { [c.from.clone(), c.to.clone()] }
+    fn decide(_d: Self, states: Vec<State>, c: Move, _now_ms: u64) -> Result<Vec<Vec<Event>>, Rejection> {
+        if !(states[0].status is .Open) || !(states[1].status is .Open) { return .Err(.NotOpen) }
+        if no_debit(states[0], c.amount) is .Some(why) { return .Err(why) }
+        if no_credit(states[1], c.amount) is .Some(why) { return .Err(why) }
+        .Ok([[Event.Withdrew { amount: c.amount }], [Event.Deposited { amount: c.amount }]])
+    }
+}
+
+/// Brings the money a transfer took out to the other account, or back if that account refuses it.
+@derive(Copy)
+pub struct Transfers {}
+
+impl hemo.Policy<Event, Command, Rejection, Command> for Transfers {
+    fn name(_p: Self) -> str { "transfers" }
+    fn keys(_p: Self, e: Event, m: hemo.Meta) -> Vec<str> { if e is .Sent { .. } { [m.stream.clone()] } else { [] } }
+    fn react(_p: Self, e: Event, _m: hemo.Meta) -> Vec<hemo.Step<Command>> {
+        match e {
+            .Sent { from, to, amount } => [hemo.Step<Command>.Send(Command.Receive { id: to.clone(), from: from.clone(), amount })],
+            _ => [],
+        }
+    }
+    fn rejected(_p: Self, e: Event, _m: hemo.Meta, _c: Command, _why: Rejection) -> Vec<Command> {
+        match e {
+            .Sent { from, amount, .. } => [Command.Refund { id: from.clone(), amount }],
+            _ => [],
+        }
+    }
+}
+
+pub const FUND_WITHIN_MS: u64 = 86_400_000
+
+/// Closes an account that gets no money within a day.
+@derive(Copy)
+pub struct Unfunded {}
+
+impl hemo.Policy<Event, Command, Rejection, Command> for Unfunded {
+    fn name(_p: Self) -> str { "unfunded" }
+    fn keys(_p: Self, e: Event, m: hemo.Meta) -> Vec<str> {
+        if e is .Opened(_) | .Deposited(_) | .Received { .. } { [m.stream.clone()] } else { [] }
+    }
+    fn react(_p: Self, e: Event, m: hemo.Meta) -> Vec<hemo.Step<Command>> {
+        match e {
+            .Opened(id) => [hemo.Step<Command>.After { id: m.stream.clone(), delay_ms: FUND_WITHIN_MS, command: Command.CloseUnfunded { id: id.clone() } }],
+            .Deposited(_) | .Received { .. } => [hemo.Step<Command>.Cancel(m.stream.clone())],
+            _ => [],
+        }
+    }
+}
+
+/// Read model: money in, money out and the number of movements.
+@derive(Eq, Show, std.Json)
+pub struct Summary { pub total_in: u64, pub total_out: u64, pub movements: u64 }
+
+@derive(Copy)
+pub struct Summaries {}
+
+impl hemo.View<Summary, Event> for Summaries {
+    fn name(_v: Self) -> str { "summaries" }
+    fn keys(_v: Self, _e: Event, m: hemo.Meta) -> Vec<str> { [m.id()] }
+    fn one_stream_per_key(_v: Self) -> bool { true }
+    fn initial(_v: Self) -> Summary { Summary { total_in: 0, total_out: 0, movements: 0 } }
+    fn evolve(_v: Self, s: Summary, e: Event, _m: hemo.Meta) -> Summary { summarize(s, e) }
+}
+
+/// Says when an account passes a round thousand coming in, as events that others can use in turn.
+@derive(Eq, Show, std.Json)
+pub enum Milestone { Passed { id: str, thousands: u64 } }
+
+@derive(Copy)
+pub struct Inflow {}
+
+impl hemo.View<u64, Event> for Inflow {
+    fn name(_v: Self) -> str { "milestones" }
+    fn keys(_v: Self, _e: Event, m: hemo.Meta) -> Vec<str> { [m.id()] }
+    fn one_stream_per_key(_v: Self) -> bool { true }
+    fn initial(_v: Self) -> u64 { 0 }
+    fn evolve(_v: Self, s: u64, e: Event, _m: hemo.Meta) -> u64 { s + match e { .Deposited(n) => n, .Received { amount, .. } => amount, _ => 0 } }
+}
+
+impl hemo.Emitter<u64, Event, Milestone> for Inflow {
+    fn emit(_v: Self, before: u64, after: u64, _e: Event, m: hemo.Meta) -> Vec<Milestone> {
+        if after / 1000 > before / 1000 { [Milestone.Passed { id: m.id(), thousands: after / 1000 }] } else { [] }
+    }
+}
+
+impl hemo.Subscribers<hemo.NoCommand, Milestone> for Inflow {
+    fn wire(_v: Self, mut w: hemo.Wire<hemo.NoCommand, Milestone>) { w.view(Milestones {}) }
+}
+
+/// How many thousands each account has passed. Fed by `milestones`, not by accounts.
+@derive(Copy)
+pub struct Milestones {}
+
+impl hemo.View<u64, Milestone> for Milestones {
+    fn name(_v: Self) -> str { "passed" }
+    fn keys(_v: Self, e: Milestone, _m: hemo.Meta) -> Vec<str> { match e { .Passed { id, .. } => [id.clone()] } }
+    fn initial(_v: Self) -> u64 { 0 }
+    fn evolve(_v: Self, _s: u64, e: Milestone, _m: hemo.Meta) -> u64 { match e { .Passed { thousands, .. } => thousands } }
+}
+
+/// The same numbers across every account, under the one key `all`.
+@derive(Copy)
+pub struct Totals {}
+
+impl hemo.View<Summary, Event> for Totals {
+    fn name(_v: Self) -> str { "totals" }
+    fn keys(_v: Self, _e: Event, _m: hemo.Meta) -> Vec<str> { ["all"] }
+    fn initial(_v: Self) -> Summary { Summary { total_in: 0, total_out: 0, movements: 0 } }
+    fn evolve(_v: Self, s: Summary, e: Event, _m: hemo.Meta) -> Summary { summarize(s, e) }
+}
+
+priv fn summarize(s: Summary, e: Event) -> Summary {
+    match e {
+        .Opened(_) | .ClosedUnfunded => s.clone(),
+        .Deposited(n) | .Refunded(n) => credit(s, n),
+        .Received { amount, .. } => credit(s, amount),
+        .Withdrew(n) => debit(s, n),
+        .Sent { amount, .. } => debit(s, amount),
+    }
+}
+
+priv fn credit(s: Summary, n: u64) -> Summary { Summary { total_in: s.total_in + n, movements: s.movements + 1, total_out: s.total_out } }
+priv fn debit(s: Summary, n: u64) -> Summary { Summary { total_out: s.total_out + n, movements: s.movements + 1, total_in: s.total_in } }
+
+/// Consumer of every event for side effects outside the database, keyed by account.
+pub const AUDIT: str = "audit"
+
+/// Accounts that moved at least `at_least`, from one page of `summaries`.
+@derive(Eq, Show, std.Json)
+pub struct Busy { pub at_least: u64, pub after: str = "" }
+
+@derive(Eq, Show, std.Json)
+pub struct BusyAccounts { pub ids: Vec<str>, pub net: i64 }
+
+@derive(Copy)
+pub struct BusyQuery {}
+
+impl hemo.Query<Busy, Summary, BusyAccounts> for BusyQuery {
+    fn name(_q: Self) -> str { "busy" }
+    fn plan(_q: Self, input: Busy) -> hemo.ListOptions { hemo.ListOptions { after: input.after.clone(), limit: 1000 } }
+    fn answer(_q: Self, input: Busy, rows: Vec<hemo.Row<Summary>>) -> BusyAccounts {
+        let out = BusyAccounts { ids: [], net: 0 }
+        for r in rows {
+            if r.state.movements < input.at_least { continue }
+            out.ids.push(r.key.clone())
+            out.net += r.state.total_in.to_i64() - r.state.total_out.to_i64()
+        }
+        out
+    }
+}
+
+/// Two events that fold to the same account, in place of a long history.
+@derive(Copy)
+pub struct Balances {}
+
+impl hemo.Compaction<State, Event> for Balances {
+    fn roll_up(_c: Self, s: State, last: hemo.Meta) -> Vec<Event> {
+        match s.status {
+            .New => [],
+            .Open => if s.funded { [Event.Opened { id: last.id() }, Event.Deposited { amount: s.balance }] } else { [Event.Opened { id: last.id() }] },
+            .Closed => [Event.Opened { id: last.id() }, Event.ClosedUnfunded],
+        }
+    }
+}
+
+/// Gives an account another name wherever other accounts mention it.
+pub struct Rename { pub from: str, pub to: str }
+
+impl hemo.Rewrite<Event> for Rename {
+    fn rewrite(r: Self, e: Event, _m: hemo.Meta) -> Option<Event> {
+        .Some(match e {
+            .Sent { from, to, amount } => Event.Sent { from: renamed(r, from), to: renamed(r, to), amount },
+            .Received { from, amount } => Event.Received { from: renamed(r, from), amount },
+            .Opened(id) => Event.Opened { id: id.clone() },
+            .Deposited(amount) => Event.Deposited { amount },
+            .Withdrew(amount) => Event.Withdrew { amount },
+            .Refunded(amount) => Event.Refunded { amount },
+            .ClosedUnfunded => Event.ClosedUnfunded,
+        })
+    }
+}
+
+priv fn renamed(r: Rename, name: str) -> str { if name == r.from { r.to.clone() } else { name.clone() } }
