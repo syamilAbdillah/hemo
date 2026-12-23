@@ -49,7 +49,6 @@ pub const ACCOUNT: hemo.Of<Account, State, Command, Event, Rejection> = hemo.Of<
 impl hemo.Aggregate<State, Command, Event, Rejection> for Account {
     fn kind(_a: Self) -> str { "account" }
     fn initial(_a: Self) -> State { State { status: .New, funded: false, balance: 0 } }
-    fn key_of(_a: Self, c: Command) -> str { hemo.Keyed.key(c) }
     fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
         match c {
             .Open { id } => if s.status is .New { .Ok([Event.Opened { id: id.clone() }]) } else { .Err(.AlreadyOpen) },

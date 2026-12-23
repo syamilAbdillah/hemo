@@ -31,7 +31,7 @@ pub struct SagaState {
     pub result: str
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, Keyed)
 pub enum SagaCommand {
     Start { id: str, input: str }
     /// A step's answer, a signal or a timer. The first one under a name counts.
@@ -69,11 +69,6 @@ pub fn saga(name: str) -> Of<Saga, SagaState, SagaCommand, SagaEvent, SagaReject
 impl Aggregate<SagaState, SagaCommand, SagaEvent, SagaRejection> for Saga {
     fn kind(a: Self) -> str { a.name.clone() }
     fn initial(_a: Self) -> SagaState { SagaState { phase: .None, input: "", log: [], undos: 0, result: "" } }
-    fn key_of(_a: Self, c: SagaCommand) -> str {
-        match c {
-            .Start { id, .. } | .Log { id, .. } | .Wake { id, .. } | .Finish { id, .. } | .GiveUp { id, .. } | .Undone { id, .. } => id.clone(),
-        }
-    }
     fn decide(_a: Self, s: SagaState, c: SagaCommand, _ctx: Ctx) -> Result<Vec<SagaEvent>, SagaRejection> {
         match c {
             .Start { input, .. } => if s.phase == .None { .Ok([SagaEvent.Started { input: input.clone() }]) } else if s.input == input { .Ok([]) } else { .Err(.InUse) },
@@ -187,7 +182,7 @@ priv fn recall<T: std.Json>(step: str, json: str) -> Result<T, Halt> {
 }
 
 /// Sends a command, exactly once. The inner result is the domain's answer, which is final.
-pub fn Flow.send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<Result<(), R>, Halt> needs { EventStore } {
+pub fn Flow.send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<Result<(), R>, Halt> needs { EventStore } {
     if f.enter(step)? is .Some(json) {
         if json == "null" { return .Ok(.Ok(())) }
         return .Ok(.Err(recall<R>(step, json)?))
@@ -206,7 +201,7 @@ pub fn Flow.send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: s
 /// Registers a command to send if the saga gives up later. Undos run in reverse order. Register it
 /// after the step it undoes. If the command is rejected, the saga is stuck until someone fixes the
 /// cause and calls `revive`.
-pub fn Flow.undo<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<(), Halt> needs { EventStore } {
+pub fn Flow.undo<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<(), Halt> needs { EventStore } {
     if !f.undo_now(step)? { return .Ok(()) }
     match move hemo.send(h, f.key(step), c, SendOptions { final: false, actor: f.actor(), root: f.root.clone() }) {
         .Ok(_) => { f.ran = true; .Err(.Stop) }

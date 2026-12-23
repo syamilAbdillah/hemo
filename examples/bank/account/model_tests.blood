@@ -10,7 +10,6 @@ priv struct Leaky {}
 impl hemo.Aggregate<State, Command, Event, Rejection> for Leaky {
     fn kind(_a: Self) -> str { "account" }
     fn initial(_a: Self) -> State { hemo.Aggregate.initial(Account {}) }
-    fn key_of(_a: Self, c: Command) -> str { hemo.Aggregate.key_of(Account {}, c) }
     fn decide(_a: Self, s: State, c: Command, ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
         if s.status is .Open && c is .CloseUnfunded(_) { .Ok([Event.ClosedUnfunded]) } else { hemo.Aggregate.decide(Account {}, s, c, ctx) }
     }
@@ -74,7 +73,6 @@ const CARELESS: hemo.Of<CarelessAccount, State, Command, Event, Rejection> = hem
 impl hemo.Aggregate<State, Command, Event, Rejection> for CarelessAccount {
     fn kind(_a: Self) -> str { "account" }
     fn initial(_a: Self) -> State { hemo.Aggregate.initial(Account {}) }
-    fn key_of(_a: Self, c: Command) -> str { hemo.Aggregate.key_of(Account {}, c) }
     fn decide(_a: Self, s: State, c: Command, ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> { hemo.Aggregate.decide(Account {}, s, c, ctx) }
     fn evolve(_a: Self, s: State, e: Event, m: hemo.Meta) -> State { hemo.Aggregate.evolve(Account {}, s, e, m) }
 }

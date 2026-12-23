@@ -100,12 +100,12 @@ pub fn answer<M: Model>(m: M, move ask: Ask) -> Answer {
     p.answer
 }
 
-pub fn Parts.aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
+pub fn Parts.aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
     answer_aggregate(h, p.ask, mut p.answer)
 }
 
 /// Like `aggregate`, for one that answers: `send_json`, and so the HTTP API, keeps its reply too.
-pub fn Parts.replying<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json, E: std.Json, R: std.Json, O: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
+pub fn Parts.replying<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, O: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
     answer_aggregate(h, p.ask, mut p.answer)
     if p.ask is .Decide { kind, command, ctx, .. } && kind == Aggregate.kind(h.it) && p.answer.fault is .None && p.answer.rejected is .None {
         let c = std.json.decode<C>(command) ?? return
@@ -150,14 +150,14 @@ pub fn Parts.query<Q: Query<I, S, O>, V: View<S, E>, E, I: std.Json, S: std.Json
 }
 
 /// Asks one aggregate. Commands sent with a typed handle and through a model both end up here.
-pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, ask: Ask, mut out: Answer) {
+pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, ask: Ask, mut out: Answer) {
     let me = Aggregate.kind(h.it)
     match ask {
         .Key { kind, command } => {
             if kind != me { return }
             out.known = true
             match move (try std.json.decode<C>(command)) {
-                .Ok(c) => { out.text = Aggregate.key_of(h.it, c) }
+                .Ok(c) => { out.text = Keyed.key(c) }
                 .Err(_) => { out.fault = .Some("the command does not decode") }
             }
         }
@@ -357,7 +357,7 @@ priv fn view_state<V: View<S, E>, S: std.Json, E>(v: V, state: Option<str>) -> O
 }
 
 /// A policy on this source whose commands go to `target`.
-pub fn Wire.policy<P: Policy<E, D, Q, C>, A: Aggregate<S, D, T, Q>, S, D: std.Json, T, Q: std.Json, C: std.Json, E>(mut w: Wire<C, E>, p: P, target: Of<A, S, D, T, Q>) {
+pub fn Wire.policy<P: Policy<E, D, Q, C>, A: Aggregate<S, D, T, Q>, S, D: std.Json + Keyed, T, Q: std.Json, C: std.Json, E>(mut w: Wire<C, E>, p: P, target: Of<A, S, D, T, Q>) {
     let name = Policy.name(p)
     let to = Aggregate.kind(target.it)
     match w.job {

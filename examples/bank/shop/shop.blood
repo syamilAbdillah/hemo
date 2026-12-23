@@ -34,7 +34,6 @@ pub const ORDER: hemo.Of<Order, State, Command, Event, Rejection> = hemo.Of<Orde
 impl hemo.Aggregate<State, Command, Event, Rejection> for Order {
     fn kind(_a: Self) -> str { "order" }
     fn initial(_a: Self) -> State { State { status: .New } }
-    fn key_of(_a: Self, c: Command) -> str { hemo.Keyed.key(c) }
     fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
         match c {
             .Place { id, account, amount } => if s.status is .New { .Ok([Event.Placed { id: id.clone(), account: account.clone(), amount }]) } else { .Err(.AlreadyPlaced) },

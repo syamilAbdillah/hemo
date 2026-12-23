@@ -1,14 +1,19 @@
-/// `@derive(hemo.Keyed)`: which instance a command is for, without writing it out.
+/// Which instance a command is for.
 namespace hemo
 
+/// Every command type has it. Derived, the key is the field `id`, and a variant without an `id: str`
+/// does not compile:
+///
 /// ```
 /// @derive(Eq, Show, std.Json, hemo.Keyed)
 /// pub enum Command { Open { id: str }, Deposit { id: str, amount: u64 } }
-///
-/// fn key_of(_a: Self, c: Command) -> str { hemo.Keyed.key(c) }
 /// ```
 ///
-/// Derived, it is the field `id`. A variant without an `id: str` does not compile.
+/// For any other key, write it out:
+///
+/// ```
+/// impl hemo.Keyed for Command { fn key(c: Self) -> str { "${c.warehouse}:${c.sku}" } }
+/// ```
 @deriver(derive_keyed)
 pub trait Keyed {
     fn key(c: Self) -> str;

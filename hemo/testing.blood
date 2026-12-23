@@ -21,7 +21,7 @@ pub struct Story<A, S, C, E, R> {
     last: Answer
 }
 
-pub fn story<A: Aggregate<S, C, E, R> + Subscribers<C, E> + std.Clone, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>) -> Story<A, S, C, E, R> {
+pub fn story<A: Aggregate<S, C, E, R> + Subscribers<C, E> + std.Clone, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>) -> Story<A, S, C, E, R> {
     Story { h: Of { it: h.it.clone() }, now_ms: 1_000_000, actor: "", state: std.json.encode<S>(Aggregate.initial(h.it)), version: 0, commands: 0, last: Answer.empty() }
 }
 
@@ -30,7 +30,7 @@ priv fn Story.ctx<A: Aggregate<S, C, E, R>, S, C, E, R>(s: Story<A, S, C, E, R>,
 }
 
 /// What has happened so far. Checked against the rules, like everything.
-pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, events: Vec<E>) needs { std.test.Asserts } {
+pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, events: Vec<E>) needs { std.test.Asserts } {
     let before = std.json.decode<S>(s.state) ?? { assert false; return }
     let out = Answer.empty()
     advance(s.h, before, events, s.ctx("story"), mut out)
@@ -39,10 +39,10 @@ pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C:
     s.version += events.len()
 }
 
-pub fn Story.when<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, c: C) needs { std.test.Asserts } {
+pub fn Story.when<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, c: C) needs { std.test.Asserts } {
     s.commands += 1
     let kind = Aggregate.kind(s.h.it)
-    let ctx = s.ctx(Aggregate.key_of(s.h.it, c))
+    let ctx = s.ctx(Keyed.key(c))
     s.last = ask_one(s.h, .Decide { kind: move kind, state: .Some(s.state.clone()), command: std.json.encode<C>(c), ctx: move ctx })
     assert s.last.fault == .None
     s.state = s.last.text.clone()
@@ -80,7 +80,7 @@ pub struct Explored {
 ///
 /// Time stands still, and `ctx.version` is the length of the path: a `decide` that looks at them is
 /// not fully explored.
-pub fn explore<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, commands: Vec<C>, limit: u64, within: S -> bool) -> Explored {
+pub fn explore<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, commands: Vec<C>, limit: u64, within: S -> bool) -> Explored {
     let kind = Aggregate.kind(h.it)
     let first = std.json.encode<S>(Aggregate.initial(h.it))
     let found: Set<str> = Set.new()
@@ -94,7 +94,7 @@ pub fn explore<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std
         at += 1
         for c in commands {
             let command = std.json.encode<C>(c)
-            let id = Aggregate.key_of(h.it, c)
+            let id = Keyed.key(c)
             let ctx = Ctx { stream: "$kind/$id", id: move id, version: path.len(), now_ms: 0, command_id: "explore", actor: "" }
             let a = ask_one(h, .Decide { kind: kind.clone(), state: .Some(state.clone()), command: command.clone(), ctx: move ctx })
             let next = path.clone()

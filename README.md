@@ -61,7 +61,7 @@ export DATABASE_URL="postgres://user@127.0.0.1:5432/mydb?sslmode=disable"
 | To | Use | In |
 |---|---|---|
 | Decide commands | `Aggregate`, with `invariant` and `transition` | `core.blood` |
-| Find a command's instance by its `id` field | `@derive(hemo.Keyed)` | `keyed.blood` |
+| Say which instance a command is for | `@derive(hemo.Keyed)`, its field `id` | `keyed.blood` |
 | Send, get an answer back, import old history | `send`, `call` (`Replies`), `import_history` | `runtime.blood` |
 | Decide over several instances | `Decision` for one type, `transact` for any | `core.blood`, `runtime.blood` |
 | Read | `state`, `read`, `list`, `watch`, `events`, `Query` | `read.blood` |

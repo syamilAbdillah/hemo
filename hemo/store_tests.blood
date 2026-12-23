@@ -9,7 +9,7 @@ priv struct Count { n: u64 }
 @derive(Copy)
 priv struct Counter { run: u64, version: u64 = 1, late: bool = false, own: bool = false }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, Keyed)
 priv enum Add { Add { id: str, by: u64 } }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -19,7 +19,6 @@ impl Aggregate<Count, Add, u64, TooMuch> for Counter {
     fn kind(a: Self) -> str { "counter-${a.run}" }
     fn state_version(a: Self) -> u64 { a.version }
     fn initial(_a: Self) -> Count { Count { n: 0 } }
-    fn key_of(_a: Self, c: Add) -> str { match c { .Add { id, .. } => id.clone() } }
     fn decide(_a: Self, s: Count, c: Add, _ctx: Ctx) -> Result<Vec<u64>, TooMuch> {
         match c { .Add { by, .. } => if s.n + by > 1000 { .Err(.TooMuch) } else { .Ok([by]) } }
     }

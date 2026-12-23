@@ -7,3 +7,9 @@ test "the key of a command is its id, wherever the field is" {
     assert Keyed.key(Keys.One { id: "a" }) == "a"
     assert Keyed.key(Keys.Late { amount: 1, id: "b/c", note: "n" }) == "b/c"
 }
+
+priv struct Restock { warehouse: str, sku: str }
+
+impl Keyed for Restock { fn key(c: Self) -> str { "${c.warehouse}:${c.sku}" } }
+
+test "a key can be written out" { assert Keyed.key(Restock { warehouse: "jkt", sku: "a1" }) == "jkt:a1" }

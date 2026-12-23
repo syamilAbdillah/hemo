@@ -19,6 +19,8 @@ pub trait Logs<T> {
 @derive(Eq, Show, std.Json)
 pub struct Append<T> { pub id: str, pub items: Vec<T> }
 
+impl<T> Keyed for Append<T> { fn key(c: Self) -> str { c.id.clone() } }
+
 /// How many items there have been.
 @derive(Copy, Eq, Show, std.Json)
 pub struct LogState { pub count: u64 }
@@ -30,7 +32,6 @@ pub enum NoRejection { None }
 impl<L: Logs<T>, T: std.Json> Aggregate<LogState, Append<T>, T, NoRejection> for Log<L> {
     fn kind(a: Self) -> str { Logs.name(a.it) }
     fn initial(_a: Self) -> LogState { LogState { count: 0 } }
-    fn key_of(_a: Self, c: Append<T>) -> str { c.id.clone() }
     fn decide(_a: Self, _s: LogState, c: Append<T>, _ctx: Ctx) -> Result<Vec<T>, NoRejection> {
         // A copy by way of the codec: `T` has no other.
         let out: Vec<T> = []
