@@ -1,5 +1,5 @@
 /// Ways to test a domain: one instance as a story, one instance in every reachable state, and the
-/// whole model under crashes. `pub` here is visible from every `_tests` file.
+/// whole model under crashes.
 namespace hemo
 
 /// One instance, without a store. `given` its past, `when` a command comes, `then` these events.

@@ -1,0 +1,35 @@
+/// The example over HTTP. A user may move their own account's money; `teller` may do anything.
+namespace domain
+
+priv struct Rules { secret: str }
+
+priv fn is_teller(who: hemo_web.Who) -> bool { who.roles.contains("teller") }
+
+impl hemo_web.Access for Rules {
+    fn who(a: Self, token: str, now_ms: u64) -> Option<hemo_web.Who> { hemo_web.check_token(a.secret, token, now_ms) }
+    fn may_send(_a: Self, who: hemo_web.Who, kind: str, id: str, command: str) -> bool {
+        if is_teller(who) { return kind != shop.TRIP }
+        if who.id == "" || kind != "account" || id != who.id { return false }
+        match move (try std.json.decode<account.Command>(command)) { .Ok(.Withdraw { .. }) | .Ok(.Transfer { .. }) => true, _ => false }
+    }
+    fn may_read(_a: Self, who: hemo_web.Who, view: str, key: Option<str>) -> bool { is_teller(who) || (who.id != "" && view == "summaries" && key == .Some(who.id.clone())) }
+    fn may_ask(_a: Self, who: hemo_web.Who, _query: str, _input: str) -> bool { is_teller(who) }
+    fn may_read_events(_a: Self, who: hemo_web.Who, kind: str, id: str) -> bool { is_teller(who) || (who.id != "" && kind == "account" && id == who.id) }
+    fn may_see_metrics(_a: Self, who: hemo_web.Who) -> bool { is_teller(who) }
+}
+
+priv layer Site(secret: str): http.Exchange needs { hemo.EventStore, hemo.Metrics, std.sys.Clock } {
+    let open: Shared<Mutex<hemo_web.Watches>> = hemo_web.watches()
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { hemo_web.routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { hemo_web.handle(shop.Bank {}, Rules { secret: secret.clone() }, open, meta, req) }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { hemo_web.pull(open, meta, mut out) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { hemo_web.close(open, meta) }
+}
+
+/// The same without a server, for `http.Call.Loopback`. It cannot watch.
+priv layer SiteApp(secret: str): http.App needs { hemo.EventStore, hemo.Metrics, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { hemo_web.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        match move hemo_web.respond(shop.Bank {}, Rules { secret: secret.clone() }, req) { .Now(r) => move r, .Follow(_) => http.Response.text(501, "watching needs a server") }
+    }
+}

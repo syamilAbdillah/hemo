@@ -1,7 +1,8 @@
 #!/bin/bash
 # Nothing lost and nothing counted twice, under crashes. Creates its own Postgres in a temporary folder, port 55432.
-# Needs ./domain, initdb, pg_ctl and psql.
+# Needs initdb, pg_ctl, psql and ./domain, from `blood build domain.main -o examples/bank/domain` at the top.
 set -u
+cd "$(dirname "$0")" || exit 1
 T=$(mktemp -d); export AUDIT_LOG=$T/audit.log LEASE_MS=1000 AUDIT_DELAY_MS=5
 export DATABASE_URL="postgres://demo@127.0.0.1:55432/postgres?sslmode=disable"
 Q() { PGOPTIONS="-c search_path=hemo" psql -qAt -h 127.0.0.1 -p 55432 -U demo postgres -c "$1"; }

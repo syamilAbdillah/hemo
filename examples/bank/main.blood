@@ -18,7 +18,7 @@ const USAGE: str = """
       install                         install new consumers, after every process runs this version
       uninstall CONSUMER              forget a consumer and what it had not handled
       worker                          run views, policies, sagas and scheduled commands
-      serve PORT                      answer HTTP on this machine, see web/web.blood
+      serve PORT                      answer HTTP on this machine, see hemo_web/web.blood
       token ID HOURS [ROLE..]         a session for serve; the role teller may do anything
       status                          one line per consumer; exit status 1 if anything is parked
       revive CONSUMER KEY             retry a parked key
@@ -152,7 +152,7 @@ priv fn serve(port: u64, secret: str) -> bool needs { hemo.EventStore, hemo.Metr
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: port.to_u16(), tick_ms: .Some(50) })?
     defer handle.release()
     std.sys.Stdio.eprintln("listening on 127.0.0.1:${handle.port()}")
-    provide { Site(secret), web.StopWithoutStore, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+    provide { Site(secret), hemo_web.StopWithoutStore, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         try { server.run_on_signals(signals)? } catch { _ => std.sys.Stdio.eprintln("the server cannot go on") }
     }
     (try hemo.EventStore.load(["health"], "")) is .Ok(_)
@@ -183,7 +183,7 @@ pub fn main() -> u8 {
                 let roles: Vec<str> = []
                 for role in args[3..args.len()] { roles.push(role.clone()) }
                 let until_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000 + std.num.parse_u64(args[2])? * 3_600_000
-                (web.sign_token(std.sys.Env.var("TOKEN_SECRET") ?? fail Usage {}, web.Who { id: args[1].clone(), roles: move roles, until_ms }), 0u8)
+                (hemo_web.sign_token(std.sys.Env.var("TOKEN_SECRET") ?? fail Usage {}, hemo_web.Who { id: args[1].clone(), roles: move roles, until_ms }), 0u8)
             } else if args.len() > 1 && args[0] == "serve" {
                 let secret = std.sys.Env.var("TOKEN_SECRET") ?? ""
                 if secret.len() < 16 { ("TOKEN_SECRET must have at least 16 characters", 2u8) } else {

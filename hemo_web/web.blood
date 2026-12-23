@@ -12,8 +12,8 @@
 /// ```
 ///
 /// Nobody may do anything until `Access` says so. A layer cannot be generic, so each program writes
-/// its own of a few lines; see `main.blood`.
-namespace web
+/// its own of a few lines; see `examples/bank/main.blood`.
+namespace hemo_web
 
 const COMMAND: u32 = 1
 const VIEW: u32 = 2

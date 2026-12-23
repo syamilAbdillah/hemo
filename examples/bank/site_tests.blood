@@ -3,7 +3,7 @@ namespace domain
 const SECRET: str = "test secret"
 
 priv fn token(id: str, roles: Vec<str>, ms: u64) -> str needs { std.sys.Clock } {
-    web.sign_token(SECRET, web.Who { id: id.clone(), roles: roles.clone(), until_ms: std.sys.Clock.wall().ns.to_u64() / 1_000_000 + ms })
+    hemo_web.sign_token(SECRET, hemo_web.Who { id: id.clone(), roles: roles.clone(), until_ms: std.sys.Clock.wall().ns.to_u64() / 1_000_000 + ms })
 }
 
 priv fn open(id: str) -> account.Command { account.Command.Open { id: id.clone() } }
@@ -11,7 +11,7 @@ priv fn open(id: str) -> account.Command { account.Command.Open { id: id.clone()
 test "the typed client sends, reads its own writes, and asks" {
     provide { std.sys.Clock.Test, hemo.EventStore.Memory, hemo.Metrics.Memory, SiteApp(SECRET), http.Call.Loopback } {
         let _ = hemo.install(shop.Bank {})?
-        let teller = web.Site { url: "http://bank.test", token: token("t", ["teller"], 60_000) }
+        let teller = hemo_web.Site { url: "http://bank.test", token: token("t", ["teller"], 60_000) }
         assert teller.send(account.ACCOUNT, "1", open("a/b c")) is .Ok(_)
         let .Ok(sent) = teller.send(account.ACCOUNT, "2", account.Command.Deposit { id: "a/b c", amount: 100 }) else { assert false; return }
         assert sent.version == 2 && sent.reply == .Some("100")
@@ -31,8 +31,8 @@ test "the typed client sends, reads its own writes, and asks" {
 test "access is refused unless it was given" {
     provide { std.sys.Clock.Test, hemo.EventStore.Memory, hemo.Metrics.Memory, SiteApp(SECRET), http.Call.Loopback } {
         let _ = hemo.install(shop.Bank {})?
-        let teller = web.Site { url: "http://bank.test", token: token("t", ["teller"], 60_000) }
-        let ann = web.Site { url: "http://bank.test", token: token("ann", [], 60_000) }
+        let teller = hemo_web.Site { url: "http://bank.test", token: token("t", ["teller"], 60_000) }
+        let ann = hemo_web.Site { url: "http://bank.test", token: token("ann", [], 60_000) }
         let _ = teller.send(account.ACCOUNT, "1", open("ann"))
         let _ = teller.send(account.ACCOUNT, "2", account.Command.Deposit { id: "ann", amount: 5 })
         hemo.drain(shop.Bank {})?
@@ -44,8 +44,8 @@ test "access is refused unless it was given" {
         assert ann.read(account.Summaries {}, "bob") is .Err(.Refused { status: 403, .. })
         assert ann.list(account.Summaries {}) is .Err(.Refused { status: 403, .. })
         assert ann.events(account.ACCOUNT, "bob") is .Err(.Refused { status: 403, .. })
-        for bad in ["", "x", "${ann.token}0", web.sign_token("other", web.Who { id: "t", roles: ["teller"], until_ms: 99_999_999_999_999 }), token("t", ["teller"], 0)] {
-            let site = web.Site { url: "http://bank.test", token: bad.clone() }
+        for bad in ["", "x", "${ann.token}0", hemo_web.sign_token("other", hemo_web.Who { id: "t", roles: ["teller"], until_ms: 99_999_999_999_999 }), token("t", ["teller"], 0)] {
+            let site = hemo_web.Site { url: "http://bank.test", token: bad.clone() }
             assert site.read(account.Summaries {}, "ann") is .Err(.Refused { status: 401, .. })
         }
     }

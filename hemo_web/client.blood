@@ -1,8 +1,8 @@
-/// Talks to a program that serves `web`, with the same types as its domain.
+/// Talks to a program that serves `hemo_web`, with the same types as its domain.
 ///
 /// Provide `http.Call.FromClient` for a server elsewhere, or `http.Call.Loopback` over the program's
 /// own `http.App` for one in the same process.
-namespace web
+namespace hemo_web
 
 pub struct Site {
     /// Such as `https://bank.example`, without a slash at the end.

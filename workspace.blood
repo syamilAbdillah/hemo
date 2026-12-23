@@ -1,0 +1,8 @@
+Workspace {
+    members: ["hemo", "hemo_web", "examples/bank"]
+    grants: [
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

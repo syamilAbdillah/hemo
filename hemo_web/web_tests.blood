@@ -1,4 +1,4 @@
-namespace web
+namespace hemo_web
 
 priv struct Anyone {}
 
@@ -9,6 +9,31 @@ impl Access for Anyone {
 
 priv fn watch(view: str, key: str, at: u64, until_ms: u64) -> Watch { Watch { view: view.clone(), key: key.clone(), at, caught_up: false, until_ms, next_ns: 0, ping_ns: 0 } }
 
+@derive(Copy)
+priv struct Chat {}
+
+@derive(Copy)
+priv struct Lengths {}
+
+impl hemo.View<u64, str> for Lengths {
+    fn name(_v: Self) -> str { "lengths" }
+    fn initial(_v: Self) -> u64 { 0 }
+    fn keys(_v: Self, _e: str, m: hemo.Meta) -> Vec<str> { [m.id()] }
+    fn evolve(_v: Self, s: u64, e: str, _m: hemo.Meta) -> u64 { s + e.len() }
+}
+
+impl hemo.Logs<str> for Chat {
+    fn name(_l: Self) -> str { "chat" }
+    fn wire(_l: Self, mut w: hemo.Wire<hemo.Append<str>, str>) { w.view(Lengths {}) }
+}
+
+const CHAT: hemo.Of<hemo.Log<Chat>, hemo.LogState, hemo.Append<str>, str, hemo.NoRejection> = hemo.Of<hemo.Log<Chat>, hemo.LogState, hemo.Append<str>, str, hemo.NoRejection> { it: hemo.Log<Chat> { it: Chat {} } }
+
+@derive(Copy)
+priv struct Chats {}
+
+impl hemo.Model for Chats { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(CHAT) } }
+
 /// One look, after a second has passed.
 priv fn look(mut w: Watch) -> (str, http.PullStep) needs { hemo.EventStore, std.sys.Clock } {
     let out = std.bytes.Bytes.new()
@@ -18,37 +43,37 @@ priv fn look(mut w: Watch) -> (str, http.PullStep) needs { hemo.EventStore, std.
 
 test "watching gives what is new, once, and starts after what the client has" {
     provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
-        let _ = hemo.install(shop.Bank {})?
-        let _ = hemo.send(account.ACCOUNT, "1", account.Command.Open { id: "a" })
-        let _ = hemo.send(account.ACCOUNT, "2", account.Command.Deposit { id: "a", amount: 5 })
-        hemo.drain(shop.Bank {})?
+        let _ = hemo.install(Chats {})?
+        let _ = hemo.send(CHAT, "1", hemo.Append { id: "a", items: ["hi"] })
+        let _ = hemo.send(CHAT, "2", hemo.Append { id: "a", items: ["all"] })
+        hemo.drain(Chats {})?
         let forever = std.i64.MAX.to_u64()
 
-        let w = watch("", "account/a", 0, forever)
+        let w = watch("", "chat/a", 0, forever)
         let (all, step) = look(mut w)
         assert step == .More && all.contains("id: 1\n") && all.contains("id: 2\n") && all.contains("event: caught_up\ndata: 2")
         assert look(mut w) == ("", http.PullStep.Wait)
         std.sys.Clock.Test.advance(std.time.seconds(1))
         assert look(mut w) == ("", http.PullStep.Wait)
-        let _ = hemo.send(account.ACCOUNT, "3", account.Command.Deposit { id: "a", amount: 6 })
+        let _ = hemo.send(CHAT, "3", hemo.Append { id: "a", items: ["bye"] })
         std.sys.Clock.Test.advance(std.time.seconds(1))
         let (more, _) = look(mut w)
         assert more.contains("id: 3\n") && !more.contains("id: 2\n") && !more.contains("caught_up")
         std.sys.Clock.Test.advance(std.time.seconds(20))
         assert look(mut w).0 == ": ping\n\n"
 
-        let later = watch("", "account/a", 2, forever)
+        let later = watch("", "chat/a", 2, forever)
         let (rest, _) = look(mut later)
         assert !rest.contains("id: 2\n") && rest.contains("id: 3\n")
 
-        let v = watch("summaries", "a", 0, forever)
+        let v = watch("lengths", "a", 0, forever)
         let (first, _) = look(mut v)
-        assert first.contains("event: state") && first.contains("total_in")
-        hemo.drain(shop.Bank {})?
+        assert first.contains("event: state") && first.contains("\"state\":\"5\"")
+        hemo.drain(Chats {})?
         std.sys.Clock.Test.advance(std.time.seconds(1))
-        assert look(mut v).0.contains("\\\"total_in\\\":11")
+        assert look(mut v).0.contains("\"state\":\"8\"")
         // The session ends while someone is watching.
-        let brief = watch("summaries", "a", 0, std.sys.Clock.wall().ns.to_u64() / 1_000_000 + 500)
+        let brief = watch("lengths", "a", 0, std.sys.Clock.wall().ns.to_u64() / 1_000_000 + 500)
         assert look(mut brief).1 == .More
         std.sys.Clock.Test.advance(std.time.seconds(1))
         assert look(mut brief).1 == .Done

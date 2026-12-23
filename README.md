@@ -3,8 +3,13 @@
 Event-sourced aggregates, views and policies for Blood, on Postgres. Inspired by
 [Alchemy Domain](https://alchemy.run/domain/), without Durable Objects.
 
+Two packages to install:
+
 - `hemo/`: the framework. Start with `core.blood`, the traits a domain implements.
-- `web/`: any model as an HTTP API, and a typed client for it.
+- `hemo_web/`: any model as an HTTP API, and a typed client for it. Optional.
+
+And one to read, `examples/bank/`:
+
 - `account/`: an aggregate, views, policies, a query, a compaction and a cross-account decision.
 - `shop/`: an order that is paid from an account, a decision over both, and a saga with undo.
 - `main.blood`, `site.blood`: all of it as a program. Run `./domain` for its commands.
@@ -12,10 +17,37 @@ Event-sourced aggregates, views and policies for Blood, on Postgres. Inspired by
 > **Status: experimental.** Blood is pre-alpha and its cryptography is unaudited. Read [Limits](#limits)
 > before you trust it with anything.
 
-## Try it
+## Install
+
+Paste this into your `package.blood`, then run `blood pkg lock`. Blood gives a package from outside
+only the access you list, which is why the grants are there. `pg` is for the connection settings.
+
+```blood
+    deps: [
+        Dep { name: "hemo", source: .Git { url: "https://github.com/syamilAbdillah/hemo", tag: "v0.1.0", path: "hemo" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+```
+
+For HTTP, add these too:
+
+```blood
+        Dep { name: "hemo_web", source: .Git { url: "https://github.com/syamilAbdillah/hemo", tag: "v0.1.0", path: "hemo_web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+
+        Grant { via: ["hemo_web", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["hemo_web", "http", "schedule"], caps: [.Clock] }
+```
+
+In a workspace, the grants go in `workspace.blood`.
+
+## Try the example
 
 ```sh
-blood build domain.main -o ./domain
+blood build domain.main -o examples/bank/domain && cd examples/bank
 export DATABASE_URL="postgres://user@127.0.0.1:5432/mydb?sslmode=disable"
 ./domain migrate && ./domain install
 ./domain worker &
@@ -42,7 +74,7 @@ export DATABASE_URL="postgres://user@127.0.0.1:5432/mydb?sslmode=disable"
 | Make personal data unreadable | `seal`, `open_sealed`, `shred` | `vault.blood` |
 | Put it together, once | `Model` | `model.blood` |
 | Measure and trace | `EventStore.Observed`, `metrics` | `observe.blood` |
-| Test | `story`, `explore`, `Relation` with `simulate` | `testing_tests.blood` |
+| Test | `story`, `explore`, `Relation` with `simulate` | `testing.blood` |
 
 Calls to other systems are Blood services: declare one, and provide the real layer or a fake.
 
@@ -110,6 +142,10 @@ only see events committed after they are installed.
 ## Testing
 
 `blood test` runs everything in memory. Set `TEST_DATABASE_URL` to a throwaway database to run the store
-contract on Postgres too. `./crash.sh` needs `blood build domain.main -o ./domain` and
-Postgres' own tools: it starts a throwaway server, runs the store contract on it, then kills workers
+contract on Postgres too. `examples/bank/crash.sh` needs `blood build domain.main -o examples/bank/domain`
+and Postgres' own tools: it starts a throwaway server, runs the store contract on it, then kills workers
 and the server under load and checks that every amount still adds up.
+
+## License
+
+[MIT](LICENSE)

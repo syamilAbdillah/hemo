@@ -6,5 +6,5 @@
 *.exp
 *.o
 *.obj
-/domain
+/examples/bank/domain
 audit.log
