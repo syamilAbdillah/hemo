@@ -9,7 +9,7 @@ pub enum Status { New, Placed, Paid, Cancelled }
 @derive(Copy, Eq, Show, std.Json)
 pub struct State { pub status: Status }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, hemo.Keyed)
 pub enum Command {
     Place { id: str, account: str, amount: u64 }
     MarkPaid { id: str }
@@ -34,13 +34,6 @@ pub const ORDER: hemo.Of<Order, State, Command, Event, Rejection> = hemo.Of<Orde
 impl hemo.Aggregate<State, Command, Event, Rejection> for Order {
     fn kind(_a: Self) -> str { "order" }
     fn initial(_a: Self) -> State { State { status: .New } }
-    fn key_of(_a: Self, c: Command) -> str {
-        match c {
-            .Place { id, .. } => id.clone(),
-            .MarkPaid(id) => id.clone(),
-            .Cancel(id) => id.clone(),
-        }
-    }
     fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
         match c {
             .Place { id, account, amount } => if s.status is .New { .Ok([Event.Placed { id: id.clone(), account: account.clone(), amount }]) } else { .Err(.AlreadyPlaced) },

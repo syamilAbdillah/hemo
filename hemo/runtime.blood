@@ -172,7 +172,7 @@ priv fn Tx.decide(mut tx: Tx, kind: str, id: str, command: str, ask: Ask -> Answ
 }
 
 /// The latest state of an instance, including what this transaction recorded.
-pub fn Tx.state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, id: str) -> Result<S, Stop> needs { EventStore } {
+pub fn Tx.state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, id: str) -> Result<S, Stop> needs { EventStore } {
     let i = tx.touch(Aggregate.kind(h.it), id) { q => ask_one(h, q) }?
     match move (try std.json.decode<S>(tx.reads[i].state)) {
         .Ok(s) => .Ok(move s),
@@ -181,7 +181,7 @@ pub fn Tx.state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: st
 }
 
 /// Records events without asking the aggregate's `decide`. Its invariants still hold.
-pub fn Tx.record<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, id: str, events: Vec<E>) -> Result<(), Stop> needs { EventStore } {
+pub fn Tx.record<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, id: str, events: Vec<E>) -> Result<(), Stop> needs { EventStore } {
     let s = tx.state(h, id)?
     let i = tx.touch(Aggregate.kind(h.it), id) { q => ask_one(h, q) }?
     let ctx = tx.ctx(i)
@@ -191,11 +191,11 @@ pub fn Tx.record<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: s
 }
 
 /// Lets an aggregate decide a command inside the transaction. A rejection rejects the whole.
-pub fn Tx.send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, c: C) -> Result<(), Stop> needs { EventStore } {
-    tx.decide(Aggregate.kind(h.it), Aggregate.key_of(h.it, c), std.json.encode<C>(c)) { q => ask_one(h, q) }
+pub fn Tx.send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, c: C) -> Result<(), Stop> needs { EventStore } {
+    tx.decide(Aggregate.kind(h.it), Keyed.key(c), std.json.encode<C>(c)) { q => ask_one(h, q) }
 }
 
-priv fn ask_one<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, q: Ask) -> Answer {
+priv fn ask_one<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, q: Ask) -> Answer {
     let out = Answer.empty()
     answer_aggregate(h, q, mut out)
     out
@@ -302,21 +302,21 @@ pub fn typed<R: std.Json>(move r: Result<Receipt, SendError<str>>) -> Result<Rec
 }
 
 /// Decides `c` against the latest state and commits the result once per `command_id`.
-pub fn send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(
+pub fn send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
     h: Of<A, S, C, E, R>, command_id: str, c: C, o: SendOptions = SendOptions {},
 ) -> Result<Receipt, SendError<R>> needs { EventStore } {
     let kind = Aggregate.kind(h.it)
-    let id = Aggregate.key_of(h.it, c)
+    let id = Keyed.key(c)
     let json = std.json.encode<C>(c)
     typed<R>(run_tx("$kind/$id", command_id, json, [], o) { mut tx => tx.decide(kind, id, json) { q => ask_one(h, q) } })
 }
 
 /// Like `send`, for an aggregate that answers. The answer is stored: a repeated command gets the same.
-pub fn call<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json, E: std.Json, R: std.Json, O: std.Json>(
+pub fn call<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, O: std.Json>(
     h: Of<A, S, C, E, R>, command_id: str, c: C, o: SendOptions = SendOptions {},
 ) -> Result<(O, Receipt), SendError<R>> needs { EventStore } {
     let kind = Aggregate.kind(h.it)
-    let id = Aggregate.key_of(h.it, c)
+    let id = Keyed.key(c)
     let json = std.json.encode<C>(c)
     let sent = typed<R>(run_tx("$kind/$id", command_id, json, [], o) { mut tx => decide_and_reply<A, S, C, E, R, O>(mut tx, h, id, c, json) })
     match move sent {
@@ -328,7 +328,7 @@ pub fn call<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: 
     }
 }
 
-priv fn decide_and_reply<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json, E: std.Json, R: std.Json, O: std.Json>(
+priv fn decide_and_reply<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, O: std.Json>(
     mut tx: Tx, h: Of<A, S, C, E, R>, id: str, c: C, json: str,
 ) -> Result<(), Stop> needs { EventStore } {
     let i = tx.touch(Aggregate.kind(h.it), id) { q => ask_one(h, q) }?
@@ -355,7 +355,7 @@ pub fn key_json<M: Model>(m: M, kind: str, command: str) -> Option<str> {
 }
 
 /// Like `send`, for a command that several instances of one aggregate must agree on. All or nothing.
-pub fn send_across<X: Decision<D, S, E, R>, D: std.Json, A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(
+pub fn send_across<X: Decision<D, S, E, R>, D: std.Json, A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
     x: X, h: Of<A, S, C, E, R>, command_id: str, c: D, o: SendOptions = SendOptions {},
 ) -> Result<Receipt, SendError<R>> needs { EventStore } {
     let keys = Decision.keys(x, c)
@@ -369,7 +369,7 @@ pub fn send_across<X: Decision<D, S, E, R>, D: std.Json, A: Aggregate<S, C, E, R
     typed<R>(run_tx(streams[0], command_id, std.json.encode<D>(c), streams, o) { mut tx => decide_across<X, D, A, S, C, E, R>(mut tx, x, h, keys, c) })
 }
 
-priv fn decide_across<X: Decision<D, S, E, R>, D, A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(
+priv fn decide_across<X: Decision<D, S, E, R>, D, A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
     mut tx: Tx, x: X, h: Of<A, S, C, E, R>, keys: Vec<str>, c: D,
 ) -> Result<(), Stop> needs { EventStore } {
     let states: Vec<S> = []
@@ -397,7 +397,7 @@ pub fn transact<R: std.Json>(name: str, command_id: str, command: str, o: SendOp
 /// Views get the events; policies and taps do not, as what they would do was done long ago.
 ///
 /// `expected` is the version the instance must have, 0 for a new one.
-pub fn import_history<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(
+pub fn import_history<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
     h: Of<A, S, C, E, R>, id: str, command_id: str, expected: u64, events: Vec<(u64, E)>, o: SendOptions = SendOptions {},
 ) -> Result<Receipt, SendError<R>> needs { EventStore } {
     let what = "import $expected"
@@ -409,7 +409,7 @@ pub fn import_history<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json,
     typed<R>(run_tx("$kind/$id", command_id, what, [], o) { mut tx => import_all<A, S, C, E, R>(mut tx, h, id, expected, events) })
 }
 
-priv fn import_all<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(
+priv fn import_all<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
     mut tx: Tx, h: Of<A, S, C, E, R>, id: str, expected: u64, events: Vec<(u64, E)>,
 ) -> Result<(), Stop> needs { EventStore } {
     let i = tx.touch(Aggregate.kind(h.it), id) { q => ask_one(h, q) }?
@@ -429,7 +429,7 @@ priv fn import_all<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C:
 pub struct Current<S> { pub version: u64, pub state: S }
 
 /// The latest state of an instance, not a view of it.
-pub fn state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, id: str) -> Current<S> needs { EventStore } fails { StoreError } {
+pub fn state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, id: str) -> Current<S> needs { EventStore } fails { StoreError } {
     let kind = Aggregate.kind(h.it)
     let stream = "$kind/$id"
     let i = EventStore.load([stream.clone()], "")?.instances[0].clone()
@@ -454,7 +454,7 @@ pub fn events<A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(h: Of<A, S, C, E, 
 ///
 /// The command's id becomes `ID@AT_MS`. A rejection is final and goes unnoticed, so give such a
 /// command an aggregate that records what matters.
-pub fn schedule<A: Aggregate<S, C, E, R>, S, C: std.Json, E, R>(h: Of<A, S, C, E, R>, id: str, c: C, at_ms: u64) -> bool needs { EventStore } fails { StoreError } {
+pub fn schedule<A: Aggregate<S, C, E, R>, S, C: std.Json + Keyed, E, R>(h: Of<A, S, C, E, R>, id: str, c: C, at_ms: u64) -> bool needs { EventStore } fails { StoreError } {
     EventStore.schedule(Aggregate.kind(h.it), id, std.json.encode<C>(c), at_ms, "")?
 }
 

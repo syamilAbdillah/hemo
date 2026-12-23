@@ -9,7 +9,7 @@ pub enum Status { New, Open, Closed }
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub struct State { pub status: Status, pub funded: bool, pub balance: u64 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, hemo.Keyed)
 pub enum Command {
     Open { id: str }
     Deposit { id: str, amount: u64 }
@@ -49,17 +49,6 @@ pub const ACCOUNT: hemo.Of<Account, State, Command, Event, Rejection> = hemo.Of<
 impl hemo.Aggregate<State, Command, Event, Rejection> for Account {
     fn kind(_a: Self) -> str { "account" }
     fn initial(_a: Self) -> State { State { status: .New, funded: false, balance: 0 } }
-    fn key_of(_a: Self, c: Command) -> str {
-        match c {
-            .Open { id } => id.clone(),
-            .Deposit { id, .. } => id.clone(),
-            .Withdraw { id, .. } => id.clone(),
-            .Transfer { id, .. } => id.clone(),
-            .Receive { id, .. } => id.clone(),
-            .Refund { id, .. } => id.clone(),
-            .CloseUnfunded { id } => id.clone(),
-        }
-    }
     fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
         match c {
             .Open { id } => if s.status is .New { .Ok([Event.Opened { id: id.clone() }]) } else { .Err(.AlreadyOpen) },

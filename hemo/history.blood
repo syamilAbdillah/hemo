@@ -171,7 +171,7 @@ priv fn refold_key(mut all: Vec<Refold>, r: Route, seq: u64) {
 /// `archive` gets the events first, maybe more than once: name what it writes after the stream and the
 /// first and last number. Consumers are not told and keep what they built. A view that is installed or
 /// rebuilt later sees only the summary, so its `evolve` must know what to do with it.
-pub fn compact<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json, K: Compaction<S, E>>(
+pub fn compact<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, K: Compaction<S, E>>(
     h: Of<A, S, C, E, R>, k: K, id: str, more_than: u64, archive: Vec<Entry> -> Result<(), str>,
 ) -> bool needs { EventStore } fails { StoreError } {
     let kind = Aggregate.kind(h.it)
@@ -200,7 +200,7 @@ pub fn compact<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std
 }
 
 /// `compact` for every instance. Returns how many were compacted.
-pub fn compact_all<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json, E: std.Json, R: std.Json, K: Compaction<S, E>>(
+pub fn compact_all<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, K: Compaction<S, E>>(
     h: Of<A, S, C, E, R>, k: K, more_than: u64, archive: Vec<Entry> -> Result<(), str>,
 ) -> u64 needs { EventStore } fails { StoreError } {
     let done: u64 = 0

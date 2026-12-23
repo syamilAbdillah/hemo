@@ -1,0 +1,22 @@
+namespace hemo
+
+@derive(Keyed)
+priv enum Keys { One { id: str }, Late { amount: u64, id: str, note: str } }
+
+test "the key of a command is its id, wherever the field is" {
+    assert Keyed.key(Keys.One { id: "a" }) == "a"
+    assert Keyed.key(Keys.Late { amount: 1, id: "b/c", note: "n" }) == "b/c"
+}
+
+priv enum Stock { Add { warehouse: str, sku: str, n: u64 }, Take { warehouse: str, sku: str, n: u64 } }
+
+impl Keyed for Stock {
+    fn key(c: Self) -> str {
+        match c { .Add { warehouse, sku, .. } | .Take { warehouse, sku, .. } => "$warehouse:$sku" }
+    }
+}
+
+test "a key can be written out" {
+    assert Keyed.key(Stock.Add { warehouse: "jkt", sku: "a1", n: 5 }) == "jkt:a1"
+    assert Keyed.key(Stock.Take { warehouse: "jkt", sku: "a1", n: 2 }) == "jkt:a1"
+}

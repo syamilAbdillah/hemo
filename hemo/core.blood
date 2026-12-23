@@ -39,7 +39,7 @@ pub fn id_of(stream: str) -> str {
     stream[at + 1..stream.len()].clone()
 }
 
-/// `S` state, `C` command, `E` event, `R` rejection.
+/// `S` state, `C` command, `E` event, `R` rejection. `C` says which instance it is for: see `Keyed`.
 pub trait Aggregate<S, C, E, R> {
     /// Stream prefix, such as `account`. Never change it. No `/`.
     fn kind(a: Self) -> str;
@@ -48,8 +48,6 @@ pub trait Aggregate<S, C, E, R> {
     fn state_version(_a: Self) -> u64 { 1 }
     /// The state of an instance that has no events yet.
     fn initial(a: Self) -> S;
-    /// Which instance a command is for.
-    fn key_of(a: Self, c: C) -> str;
     /// Turns a command into events, or rejects it.
     fn decide(a: Self, s: S, c: C, ctx: Ctx) -> Result<Vec<E>, R>;
     /// Folds one event into the state. Cannot fail.
