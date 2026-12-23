@@ -12,7 +12,13 @@ namespace hemo
 /// For any other key, write it out:
 ///
 /// ```
-/// impl hemo.Keyed for Command { fn key(c: Self) -> str { "${c.warehouse}:${c.sku}" } }
+/// pub enum Command { Add { warehouse: str, sku: str, n: u64 }, Take { warehouse: str, sku: str, n: u64 } }
+///
+/// impl hemo.Keyed for Command {
+///     fn key(c: Self) -> str {
+///         match c { .Add { warehouse, sku, .. } | .Take { warehouse, sku, .. } => "$warehouse:$sku" }
+///     }
+/// }
 /// ```
 @deriver(derive_keyed)
 pub trait Keyed {
