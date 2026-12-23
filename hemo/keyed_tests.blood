@@ -1,0 +1,9 @@
+namespace hemo
+
+@derive(Keyed)
+priv enum Keys { One { id: str }, Late { amount: u64, id: str, note: str } }
+
+test "the key of a command is its id, wherever the field is" {
+    assert Keyed.key(Keys.One { id: "a" }) == "a"
+    assert Keyed.key(Keys.Late { amount: 1, id: "b/c", note: "n" }) == "b/c"
+}

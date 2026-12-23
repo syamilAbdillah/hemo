@@ -1,0 +1,37 @@
+/// `@derive(hemo.Keyed)`: which instance a command is for, without writing it out.
+namespace hemo
+
+/// ```
+/// @derive(Eq, Show, std.Json, hemo.Keyed)
+/// pub enum Command { Open { id: str }, Deposit { id: str, amount: u64 } }
+///
+/// fn key_of(_a: Self, c: Command) -> str { hemo.Keyed.key(c) }
+/// ```
+///
+/// Derived, it is the field `id`. A variant without an `id: str` does not compile.
+@deriver(derive_keyed)
+pub trait Keyed {
+    fn key(c: Self) -> str;
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_keyed(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let std.meta.DefShape.Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else { return refuse("", "Keyed is for a command enum") }
+    if variants.len() == 0 { return refuse("", "Keyed needs at least one variant") }
+    let b = std.meta.builder(s)
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        let found = false
+        for f in v.fields { if f.name == "id" && std.meta.is_str(s, f.ty) { found = true } }
+        if !found { return refuse(v.name, "`${v.name}` needs a field `id: str` that says which instance it is for") }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", v.fields)
+        let id = std.meta.local(mut b, "id")
+        let body = quote { $id.clone() }
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let c = std.meta.param(mut b, 0u32)
+    let body = quote { match $c { ..$arms } }
+    std.meta.emit(b, [std.meta.ImplFn { name: "key", overflow: std.meta.OverflowMode.Default, body }])
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.DerivePlan { std.meta.DerivePlan.Refuse { field: field.clone(), reason: reason.clone() } }
