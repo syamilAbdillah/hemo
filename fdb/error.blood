@@ -1,0 +1,41 @@
+namespace fdb
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The cluster answered with an error; `Error.name` gives its name.
+    Code(u64)
+    /// No answer in time, or no process that could give one.
+    Unreachable(str)
+    /// The connection string cannot be used.
+    Cluster(str)
+    /// A process answered something this client does not understand.
+    Protocol(str)
+    /// The program asked for something impossible.
+    Invalid(str)
+}
+
+pub const TRANSACTION_TOO_OLD: u64 = 1007
+pub const NOT_COMMITTED: u64 = 1020
+pub const COMMIT_UNKNOWN_RESULT: u64 = 1021
+
+priv const NAMES: [(u64, str); 24] = [
+    (1000, "operation_failed"), (1001, "wrong_shard_server"), (1004, "timed_out"), (1006, "all_alternatives_failed"),
+    (1007, "transaction_too_old"), (1009, "future_version"), (1020, "not_committed"), (1021, "commit_unknown_result"),
+    (1025, "transaction_cancelled"), (1030, "request_maybe_delivered"), (1034, "watches_disabled"), (1037, "process_behind"),
+    (1038, "database_locked"), (1039, "cluster_version_changed"), (1042, "commit_proxy_memory_limit_exceeded"), (1051, "batch_transaction_throttled"),
+    (1078, "grv_proxy_memory_limit_exceeded"), (1100, "broken_promise"), (1101, "operation_cancelled"), (1213, "tag_throttled"),
+    (2003, "inverted_range"), (2101, "transaction_too_large"), (2102, "key_too_large"), (2103, "value_too_large"),
+]
+
+pub fn Error.name(e: Error) -> str {
+    let .Code(c) = e else { return std.text.show(e) }
+    for n in NAMES { if n.0 == c { return "${n.1} ($c)" } }
+    "error $c"
+}
+
+/// Whether a new transaction, begun after a pause, can succeed where this one failed.
+pub fn Error.is_retryable(e: Error) -> bool {
+    let .Code(c) = e else { return false }
+    for x in [1007u64, 1009, 1020, 1021, 1037, 1038, 1039, 1042, 1051, 1078, 1213] { if x == c { return true } }
+    false
+}

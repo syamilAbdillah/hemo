@@ -1,0 +1,111 @@
+/// Scheduled commands and the keys of the vault.
+namespace hemo
+
+/// A finished one stays, so that a repeated delivery cannot schedule it again.
+@derive(std.Json)
+priv struct Alarm {
+    due_ms: u64
+    command: str
+    root: str
+    lease: u64 = 0
+    attempts: u64 = 0
+    claims: u64 = 10
+    ready_ms: u64
+    done_ms: Option<u64> = .None
+    error: Option<str> = .None
+}
+
+priv fn alarm_key(sp: Space, kind: str, id: str) -> Vec<u8> { at(sp, TIMER, [kind.clone(), id.clone()]) }
+
+priv fn due_key(sp: Space, kind: str, ready_ms: u64, id: str) -> Vec<u8> {
+    let k = num(at(sp, DUE, [kind.clone()]), ready_ms)
+    k.append_move(std.bytes.of_str(id))
+    k
+}
+
+priv fn read_alarm(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, id: str) -> Result<Option<Alarm>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let got = get_big(mut d, mut t, [alarm_key(sp, kind, id)], true)?
+    let .Some(v) = got[0] else { return .Ok(.None) }
+    .Ok(.Some(json_of<Alarm>(v, "timer $id of $kind")?))
+}
+
+/// Keeps the list of what is due in step.
+priv fn put_alarm(mut t: fdb.Transaction, sp: Space, kind: str, id: str, old: Option<Alarm>, a: Alarm) {
+    if old is .Some(o) && o.done_ms is .None { t.clear(due_key(sp, kind, o.ready_ms, id)) }
+    if a.done_ms is .None { t.set(due_key(sp, kind, a.ready_ms, id), b"") }
+    if a.done_ms is .Some(ms) { t.set(aged_key(sp, ms, TIMER, kind, id), b"") }
+    put_big(mut t, alarm_key(sp, kind, id), std.bytes.of_str(std.json.encode<Alarm>(a)), old is .None)
+}
+
+priv fn f_schedule(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, id: str, command: str, at_ms: u64, root: str) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let old = (read_alarm(mut d, mut t, sp, kind, id)?)?
+    if old is .Some(o) {
+        if if o.done_ms is .Some(_) { at_ms <= o.due_ms } else { at_ms == o.due_ms && command == o.command } { return .Ok(false) }
+    }
+    put_alarm(mut t, sp, kind, id, old, Alarm { due_ms: at_ms, command: command.clone(), root: root.clone(), ready_ms: at_ms, lease: new_lease()? })
+    .Ok(true)
+}
+
+priv fn f_claim_due(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, lease_ms: u64, claims: u64) -> Result<Option<Due>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let now = wall_ms()
+    let base = at(sp, DUE, [kind.clone()])
+    let begin = base.clone()
+    let end = num(base.clone(), now + 1)
+    while true {
+        let due = t.peek_range(mut d, fdb.Range { begin: begin.clone(), end: end.clone(), limit: 64 })?
+        for p in due {
+            let id = std.text.from_utf8_lossy(p.key.view_of()[base.len() + 8..])
+            let .Some(a) = (read_alarm(mut d, mut t, sp, kind, id)?)? else { continue }
+            if a.done_ms is .Some(_) || a.attempts >= claims || a.ready_ms > now { continue }
+            let next = Alarm { lease: new_lease()?, attempts: a.attempts + 1, claims, ready_ms: now + lease_ms, ..a.clone() }
+            put_alarm(mut t, sp, kind, id, .Some(a), next)
+            return .Ok(.Some(Due { kind: kind.clone(), id: move id, due_ms: next.due_ms, command: next.command.clone(), root: next.root.clone(), lease: next.lease, attempts: next.attempts }))
+        }
+        if due.len() < 64 { break }
+        begin = fdb.key_after(due[63].key)
+    }
+    .Ok(.None)
+}
+
+/// Finishes a timer, or moves it to `retry_ms`. Without a `lease` it applies whoever holds it. False if
+/// it was finished, or somebody else holds it.
+priv fn f_settle(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, id: str, lease: Option<u64>, retry_ms: Option<u64>, why: Option<str>) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let .Some(a) = (read_alarm(mut d, mut t, sp, kind, id)?)? else { return .Ok(false) }
+    if a.done_ms is .Some(_) || (lease ?? a.lease) != a.lease { return .Ok(false) }
+    let next = match retry_ms {
+        .Some(ms) => Alarm { ready_ms: ms, error: why.clone(), ..a.clone() }
+        // The command goes, as it can hold personal data.
+        .None => Alarm { done_ms: .Some(wall_ms()), command: "null", error: .None, ..a.clone() }
+    }
+    put_alarm(mut t, sp, kind, id, .Some(a), next)
+    .Ok(true)
+}
+
+priv fn f_revive_timer(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, id: str) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let .Some(a) = (read_alarm(mut d, mut t, sp, kind, id)?)? else { return .Ok(false) }
+    if a.done_ms is .Some(_) { return .Ok(false) }
+    let next = Alarm { attempts: 0, ready_ms: wall_ms(), ..a.clone() }
+    put_alarm(mut t, sp, kind, id, .Some(a), next)
+    .Ok(true)
+}
+
+priv fn f_keep_key(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, subject: str, key: str) -> Result<Option<str>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let k = at(sp, VAULT, [subject.clone()])
+    if t.get(mut d, k)? is .Some(v) { return .Ok(kept(v)) }
+    t.set(k, std.bytes.of_str(key))
+    .Ok(.Some(key.clone()))
+}
+
+priv fn kept(v: [u8]) -> Option<str> { if v.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(v)) } }
+
+priv fn f_find_key(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, subject: str) -> Result<Option<str>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if t.get(mut d, at(sp, VAULT, [subject.clone()]))? is .Some(v) { .Ok(kept(v)) } else { .Ok(.None) }
+}
+
+priv fn f_shred_key(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, subject: str) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let k = at(sp, VAULT, [subject.clone()])
+    let old = t.get(mut d, k)? ?? []
+    // The key itself stays, so that nobody makes a new one under the same name.
+    t.set(k, b"")
+    .Ok(old.len() > 0)
+}

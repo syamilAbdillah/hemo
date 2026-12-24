@@ -1,0 +1,107 @@
+namespace fdb
+
+priv fn value_of(d: [u8], id: u32) -> Table fails { Malformed } {
+    match answer(d, id)? { .Value(t) => t, .Failed(_) => fail Malformed { at: 0 } }
+}
+
+test "reads replies written by the C++ server" {
+    let d = std.enc.hex_decode_vec(GET_GOLDEN)?
+    assert read_value(d, value_of(d, GET_REPLY)?)? == Option.Some(std.bytes.of_str("the value"))
+    let d = std.enc.hex_decode_vec(GET_ABSENT_GOLDEN)?
+    assert read_error(d, value_of(d, GET_REPLY)?, 1)? == Option.Some(1037u64)
+    assert read_value(d, value_of(d, GET_REPLY)?)?.is_none()
+    let d = std.enc.hex_decode_vec(GET_ERROR_GOLDEN)?
+    let code: u64 = match answer(d, GET_REPLY)? { .Failed(c) => c, .Value(_) => 0 }
+    assert code == 1009
+    let d = std.enc.hex_decode_vec(RANGE_GOLDEN)?
+    let page = read_page(d, value_of(d, RANGE_REPLY)?)?
+    assert page.more && page.pairs.len() == 3
+    assert page.pairs[0] == Pair { key: std.bytes.of_str("range/b"), value: std.bytes.of_str("value-b") }
+    assert page.pairs[1].value.len() == 0 && page.pairs[2].value == [0u8, 1u8]
+    let d = std.enc.hex_decode_vec(COMMIT_GOLDEN)?
+    assert read_commit(d, value_of(d, COMMIT_REPLY)?)? == Option.Some(Stamp { version: 6_000_000_000_500, batch: 17 })
+    let d = std.enc.hex_decode_vec(READ_VERSION_GOLDEN)?
+    assert read_read_version(d, value_of(d, READ_VERSION_REPLY)?)? == (5_000_000_000_123i64, true)
+}
+
+test "reads where proxies and storage servers are" {
+    let d = std.enc.hex_decode_vec(CLIENT_INFO_GOLDEN)?
+    let info = read_client_info(d, value_of(d, CLIENT_INFO)?)?
+    assert info.id == Uid { a: 897520, b: 897521 }
+    // The second of each kind is provisional.
+    assert info.grv.len() == 1 && info.commit.len() == 1
+    assert info.grv[0].at.text() == "10.0.0.1:4500" && info.grv[0].token == Uid { a: 7484982580689764353, b: 7484982580689764352 }
+    assert info.forward == Option.Some("forward-connection-string@10.0.0.9:4500")
+    let d = std.enc.hex_decode_vec(LOCATIONS_GOLDEN)?
+    let shards = read_locations(d, value_of(d, LOCATIONS_REPLY)?)?
+    assert shards.len() == 2
+    assert shards[0].keys == Bounds { begin: std.bytes.of_str("loc/a"), end: std.bytes.of_str("loc/m") }
+    // The other server does not accept requests.
+    assert shards[0].servers.len() == 1 && shards[0].servers[0].token.a == 7957860541563666433
+}
+
+test "reads back what it writes" {
+    let id = Uid { a: 5, b: 7 }
+    let d = get_value(b"key", 99, id)
+    let t = root(d)?.table(d, 0)?
+    assert u32_at(d, 4)? == 8454530
+    assert std.text.from_utf8_lossy(t.blob(d, 0)?) == "key"
+    assert t.i64(d, 1)? == 99 && t.table(d, 4)?.id(d, 0)? == id && t.table(d, 6)?.i64(d, 0)? == -1
+    let w = Writes { reads: [Bounds { begin: [1], end: [1, 0] }], writes: [Bounds { begin: [1], end: [9] }], mutations: [Mutation { op: .Set, a: [1], b: [2, 3] }], snapshot: -5 }
+    let d = commit_transaction(w, id)
+    let t = root(d)?.table(d, 0)?.table(d, 0)?
+    assert read_range(d, t.list(d, 0)?.table(d, 0)?)? == w.reads[0]
+    // One key: only its end is sent.
+    assert t.list(d, 0)?.table(d, 0)?.blob(d, 1)?.len() == 0
+    assert read_range(d, t.list(d, 1)?.table(d, 0)?)? == w.writes[0]
+    assert t.list(d, 2)?.table(d, 0)?.blob(d, 2)?.to_vec() == [2u8, 3u8]
+    assert t.i64(d, 3)? == -5
+}
+
+/// Reads everything a reply can hold.
+priv fn read_all(d: [u8]) fails { Malformed } {
+    if answer(d, CLIENT_INFO)? is .Value(t) { let _ = read_client_info(d, t)? }
+}
+
+priv fn read_more(d: [u8]) fails { Malformed } {
+    let .Value(t) = answer(d, CLIENT_INFO)? else { return }
+    let _ = read_locations(d, t) ?? []
+    let _ = read_page(d, t) ?? Page { pairs: [], more: false }
+    let _ = read_value(d, t)?
+}
+
+// A coordinator that just started uses the first request it gets to find the leader for everybody.
+test "coordinators are sent as public addresses" {
+    let d = open_database("d:i", [Coordinator { host: "10.0.0.2", port: 4500 }, Coordinator { host: "db", port: 1 }], Uid { a: 0, b: 0 }, Uid { a: 2, b: 3 })
+    let t = root(d)?.table(d, 0)?
+    let c = t.list(d, 5)?.table(d, 0)?
+    assert t.list(d, 5)?.len == 1 && t.list(d, 7)?.len == 1
+    assert c.u16(d, 1)? == 4500 && c.u16(d, 2)? == 0
+    assert read_address(d, c)? is .Some(a) && a.text() == "10.0.0.2:4500"
+}
+
+test "damaged messages are refused, never read out of bounds" {
+    for golden in [CLIENT_INFO_GOLDEN, LOCATIONS_GOLDEN, RANGE_GOLDEN, GET_GOLDEN] {
+        let whole = std.enc.hex_decode_vec(golden)?
+        whole.put_u32_le(4, 0x02000000 | CLIENT_INFO)
+        for n in 0..whole.len() { read_all(whole.view_of()[0..n]) ?? () }
+        for i in 8..whole.len() {
+            for flip in [1u8, 128, 255] {
+                let d = whole.clone()
+                d[i] = d[i] ^ flip
+                read_all(d) ?? ()
+                read_more(d) ?? ()
+            }
+        }
+    }
+}
+
+test "cluster files" {
+    let c = parse_cluster("# comment\n\ndesc:abc@10.0.0.1:4500, fdb.local:4501,[::1]:4502\n")?
+    assert c.key == "desc:abc"
+    assert [x.host.clone() for x in c.coordinators] == ["10.0.0.1", "fdb.local", "::1"]
+    assert c.coordinators[1].address().is_none() && c.coordinators[2].address().is_some()
+    for bad in ["", "x@1.2.3.4:4500", "a:b@", "a:b@host", "a:b@h:0", "a:b@1.2.3.4:4500:tls"] {
+        assert (try parse_cluster(bad)).is_err()
+    }
+}

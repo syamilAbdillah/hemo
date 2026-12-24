@@ -1,0 +1,25 @@
+namespace fdb
+
+@overflow(wrap)
+priv fn sample(n: u64) -> Vec<u8> { [((i * 31 + (i >> 8) * 7 + 11) & 255).to_u8() for i in 0..n] }
+
+// Expected values are from the C reference that ships with FoundationDB.
+test "xxh3 matches the reference on every code path" {
+    let d = sample(70_000)
+    let want: Vec<(u64, u64)> = [
+        (0, 0x2D06800538D394C2), (1, 0x4A4139CAF4136257), (2, 0x8D5532536223DB80), (3, 0x23EC710A31C5E770),
+        (4, 0xF4363E724D92BB05), (7, 0x59374C314BFCBC6E), (8, 0x08DC7C277FA2E559), (9, 0x431DA44883C907DA),
+        (16, 0x7DD75ADF86947281), (17, 0x1317DBD807B39570), (32, 0xE41F3014FA9FDB70), (33, 0xA48CFB6E0BA527E4),
+        (64, 0xBA6AC3B7D4E8960A), (65, 0x5562E91B531E3E44), (96, 0x927820500935992B), (97, 0xD2DF57B31DB30AE6),
+        (128, 0x7D91E70ACFD1AEEC), (129, 0x97EC3C2CDE08D0D6), (240, 0xB89B55D40B7790B7), (241, 0x2ACF000988B1570B),
+        (1024, 0x35AF07269CF9948B), (1025, 0x07BEBED893D30466), (1088, 0x60DB239A9C08D5FF), (69_999, 0xAB3485CCABBA8926),
+    ]
+    for w in want { assert xxh3(d.view_of()[0..w.0]) == w.1 }
+}
+
+test "xxh3 matches the reference for every length up to 3000" {
+    let d = sample(3000)
+    let all: u64 = 0
+    for n in 0..3000 { all = std.u64.rotate_left(all, 1) ^ xxh3(d.view_of()[0..n]) }
+    assert all == 0x9BE30C2D356DC7FC
+}

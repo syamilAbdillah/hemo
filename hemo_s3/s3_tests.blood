@@ -1,0 +1,60 @@
+namespace hemo_s3
+
+test "requests are signed as Amazon's example says" {
+    // From "Signature Calculations for the Authorization Header" in the Amazon S3 API Reference.
+    let b = Bucket { url: "https://examplebucket.s3.amazonaws.com", zone: "us-east-1", key_id: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let at = stamp(1_369_353_600_000)
+    assert at == "20130524T000000Z" && stamp(1_709_251_199_000) == "20240229T235959Z" && stamp(1_735_689_600_000) == "20250101T000000Z"
+    let sha = hex_sha([])
+    let headers: Vec<(str, str)> = [("host", "examplebucket.s3.amazonaws.com"), ("range", "bytes=0-9"), ("x-amz-content-sha256", sha.clone()), ("x-amz-date", at.clone())]
+    let auth = authorization(b, "GET", "/test.txt", headers, sha, at)
+    assert auth.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+}
+
+test "an address without a bucket is refused" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        for url in ["s3.example", "https://", "https://x.example/bucket/", "https://x.example/a b"] {
+            let b = Bucket { url: url.clone(), zone: "", key_id: "", secret: "" }
+            assert (try { provide { Archive(b) } { () } }) is .Err(.Invalid(_))
+        }
+    }
+}
+
+/// Needs TEST_S3_URL, TEST_S3_KEY and TEST_S3_SECRET, of a bucket for tests.
+test "objects are kept, read in parts, and removed" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("TEST_S3_URL") ?? ""
+        if url == "" { return }
+        let b = Bucket { url: move url, zone: std.sys.Env.var("TEST_S3_REGION") ?? "us-east-1", key_id: std.sys.Env.var("TEST_S3_KEY") ?? "", secret: std.sys.Env.var("TEST_S3_SECRET") ?? "", prefix: "test/${std.sys.Clock.wall().ns}/" }
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { Archive(b) } {
+                let bytes: Vec<u8> = []
+                for i in 0..5_000_000 { bytes.push((i * i % 251).to_u8()) }
+                assert hemo.Archive.get("packs/aa/1", 0, 0)? is .None
+                hemo.Archive.put("packs/aa/1", bytes)?
+                assert hemo.Archive.get("packs/aa/1", 0, 0)? == .Some(bytes.clone())
+                assert hemo.Archive.get("packs/aa/1", 1_234_567, 1000)? == .Some(bytes.view_of()[1_234_567..1_235_567].to_vec())
+                hemo.Archive.remove("packs/aa/1")?
+                hemo.Archive.remove("packs/aa/1")?
+                assert hemo.Archive.get("packs/aa/1", 5, 10)? is .None
+            }
+            let wrong = Bucket { secret: "wrong", ..b.clone() }
+            provide { Archive(wrong) } { assert (try hemo.Archive.put("x", [1])) is .Err(.Backend(_)) && (try hemo.Archive.get("x", 0, 0)) is .Err(.Backend(_)) }
+            let cluster = std.sys.Env.var("TEST_FDB_CLUSTER") ?? ""
+            if cluster == "" { return }
+            // The whole way: events that move there, are read, and are erased.
+            provide { Archive(b), hemo.EventStore.Foundation(hemo.FoundationConfig { cluster: move cluster, space: "hemo-test/s3/${std.sys.Clock.wall().ns}" }) } {
+                let entries: Vec<hemo.Entry> = [hemo.Entry { meta: hemo.Meta { stream: "k/x", seq: i, at_ms: 1_600_000_000_000, command_id: "c", actor: "", root: "c" }, event: "\"${"$i".repeat(2000)}\"" } for i in 1..1001]
+                let routes: Vec<Vec<hemo.Route>> = [[] for _ in 0..1000]
+                hemo.EventStore.commit(hemo.Commit { stream: "k/x", command_id: "c", receipt: .None, known: [], parts: [hemo.Part { kind: "k", stream: "k/x", expected: 0, state_version: 1, state: "0", entries: entries.clone(), routes: move routes }] })?
+                // About 4 MB at a time.
+                assert hemo.EventStore.offload(1)? + hemo.EventStore.offload(1)? == 1000 && hemo.EventStore.offload(1)? == 0
+                let all = hemo.EventStore.history("k/x", 990, 1000, 100)?
+                assert all.view_of() == entries.view_of()[990..1000]
+                let gone: Vec<u64> = [i for i in 1..1000]
+                assert hemo.EventStore.replace(hemo.Replace { kind: "k", stream: "k/x", expected: 1000, state_version: 1, state: "0", remove: move gone, put: [], notify: [], forget: true, after: [] })?
+                assert hemo.EventStore.history("k/x", 0, 1000, 100)?.len() == 1
+            }
+        }
+    }
+}

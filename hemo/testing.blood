@@ -146,9 +146,9 @@ pub trait Relation {
     fn broken(r: Self, w: World) -> Option<str>;
 }
 
-priv struct Dice { x: u64 }
+struct Dice { x: u64 }
 
-priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
     // Small multiplier, so that nothing overflows.
     d.x = (d.x * 48271 + 11) % 2147483647
     d.x / 7 % sides

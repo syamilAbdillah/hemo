@@ -1,6 +1,8 @@
-/// Event-sourced aggregates, policies and sagas on Postgres, and their events delivered at least once.
+/// Event-sourced aggregates, policies and sagas on FoundationDB, and their events delivered at least once.
 Package {
     name: "hemo"
     version: "0.1.0"
-    deps: [Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }]
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Env, .Process, .Stdio, .Scheduler]
+    deps: [Dep { name: "fdb", caps: [.Clock, .Net, .Random] }]
 }

@@ -1,0 +1,323 @@
+/// Changing events that are already stored.
+///
+/// What is in the database changes in place. A pack that holds an affected event is read, and another
+/// one is made without it; the transaction that changes the state also makes the new pack count.
+namespace hemo
+
+/// More new events than this do not go in the transaction itself, but in packs.
+priv const DIRECT_BYTES: u64 = 3_000_000
+/// Notices in one transaction. The others follow right after it, or when the store is opened again.
+priv const NOTICES: u64 = 8000
+
+/// A pointer to a slice, and what comes in its place.
+priv struct Swap { stream: str, old: Segment, new: Option<Segment> }
+
+/// What was made before the transaction.
+priv struct Prepared {
+    /// Everything below was made for this state of the stream's storage.
+    revision: i64
+    swaps: Vec<Swap>
+    /// New slices, of events that were in the database up to `packed_to`.
+    added: Vec<Segment>
+    packed_to: u64
+    /// New packs. They must still be there.
+    made: Vec<str>
+    /// Packs that nothing points at afterwards.
+    old: Vec<str>
+    job: Option<str>
+    /// A pack that could not be read. It was replaced just now, or lost.
+    lost: Option<str>
+}
+
+/// A slice in which events change. It begins after the slice before it, so it can take new events there.
+priv struct Affected { it: Segment, after: u64 }
+
+priv enum Replaced {
+    Done(bool)
+    /// The packs in which events change, for this revision, and the end of the last pack.
+    Prepare(i64, Vec<Affected>, u64)
+}
+
+priv fn put_bytes(all: Vec<Entry>) -> u64 {
+    let n: u64 = 0
+    for x in all { n += x.event.len() + x.meta.command_id.len() + x.meta.actor.len() + x.meta.root.len() + x.meta.stream.len() * 2 + 100 }
+    n
+}
+
+priv fn do_replace(db: fdb.Pool, sp: Space, r: Replace) -> bool needs { fdb.Io, Archive } fails { StoreError } {
+    finish_jobs(db, sp, .Some(r.stream.clone()))?
+    let ready: Option<Prepared> = .None
+    for _ in 0..MAX_ATTEMPTS {
+        let p = ready.clone()
+        let done = tx<Replaced>(db) { mut d, mut t => try f_replace(mut d, mut t, sp, r, p) }?
+        match move done {
+            .Done(ok) => {
+                if ready is .Some(x) && x.job is .Some(_) { finish_jobs(db, sp, .Some(r.stream.clone()))? }
+                // Personal data must not stay in a pack that nobody reads any more.
+                if ready is .Some(x) && x.old.len() > 0 {
+                    try { sweep(db, sp)? } catch { e => fail StoreError.Backend("history was changed, but an old copy is in the archive until the next prune: ${std.text.show(e)}") }
+                }
+                return ok
+            }
+            .Prepare(revision, segments, packed_to) => ready = .Some(prepare(db, sp, r, revision, segments, packed_to)?)
+        }
+    }
+    if ready is .Some(x) && x.lost is .Some(name) { fail StoreError.Corrupt("the archive has lost pack $name") }
+    fail StoreError.Conflict
+}
+
+priv fn f_replace(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, r: Replace, ready: Option<Prepared>) -> Result<Replaced, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let found = t.get_all(mut d, [at(sp, HEAD, [r.stream.clone()]), at(sp, REVISION, [r.stream.clone()])])?
+    if found[0] is .None || first_word(found[0], 0) != r.expected { return .Err(.Conflict) }
+    let revision = fdb.counter(found[1])
+    let gone: Set<u64> = Set.new()
+    for s in r.remove { let _ = gone.insert(s) }
+    let changed: Set<u64> = Set.new()
+    for x in r.put { let _ = changed.insert(x.meta.seq) }
+    let waiting = pending(mut d, mut t, sp, r.stream, 0, std.u64.MAX)?
+    for p in waiting { if r.after.contains(p.consumer) && (gone.contains(p.seq) || changed.contains(p.seq)) { return .Ok(.Done(false)) } }
+
+    let base = at(sp, SEGMENT, [r.stream.clone()])
+    let affected: Vec<Affected> = []
+    let packed_to: u64 = 0
+    let touched = r.remove.clone()
+    for x in r.put { touched.push(x.meta.seq) }
+    touched.sort()
+    let next: u64 = 0
+    for p in t.peek_range(mut d, inside(base))? {
+        let s = read_segment(r.stream, p)?
+        let after = packed_to
+        packed_to = s.upto
+        // An event belongs to the first slice that ends at or after it, also when it fills a gap.
+        let from = next
+        while next < touched.len() && touched[next] <= s.upto { next += 1 }
+        if next > from { affected.push(Affected { it: move s, after }) }
+    }
+    let direct: Vec<Entry> = [x.clone() for x in r.put if x.meta.seq > packed_to]
+    let is_large = put_bytes(direct) > DIRECT_BYTES
+    let fits = if ready is .Some(p) { p.revision == revision && p.lost is .None } else { affected.len() == 0 && !is_large && r.notify.len() <= NOTICES }
+    if fits && ready is .Some(p) { fits = still_true(mut d, mut t, sp, p)? }
+    if !fits { return .Ok(.Prepare(revision, affected, packed_to)) }
+
+    let kinds = members(mut d, mut t, sp, r.kind)?
+    let now = wall_ms()
+    if ready is .Some(p) {
+        for s in p.swaps {
+            t.clear(segment_key(sp, s.stream, s.old.upto))
+            if s.new is .Some(n) { t.set(segment_key(sp, s.stream, n.upto), segment_value(n)) }
+            t.add(at(sp, REVISION, [s.stream.clone()]), 1)
+        }
+        if p.added.len() > 0 {
+            t.clear_range(num(at(sp, EVENT, [r.stream.clone()]), 0), beyond(num(at(sp, EVENT, [r.stream.clone()]), p.packed_to)))
+            for s in p.added { t.set(segment_key(sp, r.stream, s.upto), segment_value(s)) }
+        }
+        packed_to = std.num.max(packed_to, p.packed_to)
+        for n in p.made { t.clear(at(sp, GARBAGE, [n.clone()])) }
+        for n in p.old { set_garbage(mut t, sp, n, 0) }
+        if p.job is .Some(n) {
+            t.clear(at(sp, GARBAGE, [n.clone()]))
+            t.set(at(sp, JOB, [r.stream.clone(), n.clone()]), le(0))
+        }
+    }
+    clear_events(mut t, sp, r.stream, r.remove, packed_to)
+    for x in r.put {
+        if x.meta.seq <= packed_to { continue }
+        put_event(mut t, sp, x, false)
+        t.set(day_key(sp, x.meta.at_ms / DAY_MS, r.stream), b"")
+    }
+    for p in waiting { if gone.contains(p.seq) { drop_delivery(mut t, sp, p.consumer, p.key, r.stream, p.seq, p.id) } }
+    let added = adding(now)
+    for i in 0..std.num.min(r.notify.len(), NOTICES) {
+        let x = r.notify[i]
+        if kinds.contains(x.2.consumer) { enqueue(mut t, sp, mut added, x.2.consumer, x.2.key, r.stream, x.0, x.1) }
+    }
+    announce(mut t, sp, added)
+    if r.forget { t.clear_range(at(sp, RECEIPT, [r.stream.clone()]), beyond(at(sp, RECEIPT, [r.stream.clone()]))) }
+    t.add(at(sp, REVISION, [r.stream.clone()]), 1)
+    put_head(mut t, sp, r.stream, Head { version: r.expected + 1, state_version: r.state_version, state: r.state.clone() }, false)
+    .Ok(.Done(true))
+}
+
+/// Clears runs of numbers together.
+priv fn clear_events(mut t: fdb.Transaction, sp: Space, stream: str, remove: Vec<u64>, packed_to: u64) {
+    let all = remove.clone()
+    all.sort()
+    let base = at(sp, EVENT, [stream.clone()])
+    let i: u64 = 0
+    while i < all.len() {
+        let first = i
+        while i + 1 < all.len() && all[i + 1] <= all[i] + 1 { i += 1 }
+        if all[i] > packed_to { t.clear_range(num(base.clone(), all[first]), beyond(num(base.clone(), all[i]))) }
+        i += 1
+    }
+}
+
+/// Whether nobody changed the pointers, or removed the new packs. The commit fails if they do now.
+priv fn still_true(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, p: Prepared) -> bool needs { fdb.Io } fails { fdb.Error } {
+    let keys = [segment_key(sp, s.stream, s.old.upto) for s in p.swaps]
+    let all = t.get_all(mut d, keys)?
+    for i in 0..p.swaps.len() { if all[i] is .Some(v) && v == segment_value(p.swaps[i].old) { continue } else { return false } }
+    let made: Vec<Vec<u8>> = [at(sp, GARBAGE, [n.clone()]) for n in p.made]
+    if p.job is .Some(n) { made.push(at(sp, GARBAGE, [n.clone()])) }
+    for v in t.get_all(mut d, made)? { if !is_alive(v) { return false } }
+    true
+}
+
+/// Makes the packs that a change needs, and stores them.
+priv fn prepare(db: fdb.Pool, sp: Space, r: Replace, revision: i64, affected: Vec<Affected>, packed_to: u64) -> Prepared needs { fdb.Io, Archive } fails { StoreError } {
+    let out = Prepared { revision, swaps: [], added: [], packed_to, made: [], old: [], job: .None, lost: .None }
+    let archived = Archive.is_on()
+    let put: Map<u64, Entry> = Map.new()
+    for x in r.put { put.insert(x.meta.seq, x.clone()) }
+    let gone: Set<u64> = Set.new()
+    for s in r.remove { let _ = gone.insert(s) }
+
+    for a in affected {
+        if out.old.contains(a.it.pack) { continue }
+        let p = prepare_pack(db, sp, r, a.it.pack, affected, put, gone)?
+        let .Some((packing, swaps)) = p else { out.lost = .Some(a.it.pack.clone()); return out }
+        out.old.push(a.it.pack.clone())
+        let name = pack_name(archived)?
+        if packing.slices.len() > 0 {
+            store_pack(db, sp, name, packing.finish())?
+            out.made.push(name.clone())
+        }
+        for s in swaps { out.swaps.push(Swap { stream: s.stream.clone(), old: s.old.clone(), new: if s.new is .Some(n) { .Some(Segment { pack: name.clone(), ..n.clone() }) } else { .None } }) }
+    }
+    let direct: Vec<Entry> = [x.clone() for x in r.put if x.meta.seq > packed_to]
+    if put_bytes(direct) > DIRECT_BYTES { pack_hot(db, sp, r, direct, gone, archived, mut out)? }
+    if r.notify.len() > NOTICES {
+        // Always in the database, as it is gone in a moment.
+        let name = pack_name(false)?
+        store_pack(db, sp, name, encode_notices(r.kind, r.notify.view_of()[NOTICES..]))?
+        out.job = .Some(name)
+    }
+    out
+}
+
+/// The new content for a pack, with the slices of other streams as they are.
+priv fn prepare_pack(db: fdb.Pool, sp: Space, r: Replace, name: str, affected: Vec<Affected>, put: Map<u64, Entry>, gone: Set<u64>) -> Option<(Packing, Vec<Swap>)> needs { fdb.Io, Archive } fails { StoreError } {
+    let .Some(bytes) = read_pack(db, sp, name, 0, 0)? else { return .None }
+    let slices = slices_of(bytes) ?? fail StoreError.Corrupt("cannot read pack $name")
+    let keys: Vec<Vec<u8>> = [segment_key(sp, s.stream, s.upto) for s in slices]
+    let now = tx<Vec<Option<Vec<u8>>>>(db) { mut d, mut t => match move (try t.peek_all(mut d, keys)) { .Ok(v) => .Ok(.Ok(move v)), .Err(e) => .Err(move e) } }?
+    let out = packing()
+    let swaps: Vec<Swap> = []
+    for i in 0..slices.len() {
+        let s = slices[i]
+        let old = segment_of(name, s)
+        // A slice that nothing points at was replaced or erased before.
+        if !(now[i] is .Some(v) && v == segment_value(old)) { continue }
+        let raw = bytes.view_of()[s.at..s.at + s.len]
+        let change: Option<u64> = .None
+        for a in affected { if s.stream == r.stream && a.it == old { change = .Some(a.after) } }
+        let .Some(after) = change else {
+            out.keep(s, raw)
+            swaps.push(Swap { stream: s.stream.clone(), old: old.clone(), new: .Some(segment_of("", out.slices[out.slices.len() - 1])) })
+            continue
+        }
+        let entries: Vec<Entry> = []
+        for x in unpack(s.stream, raw, s.sum) ?? fail StoreError.Corrupt("cannot read events ${s.from} to ${s.upto} of ${s.stream} in $name") {
+            if !gone.contains(x.meta.seq) && !put.contains(x.meta.seq) { entries.push(x.clone()) }
+        }
+        for x in r.put { if x.meta.seq > after && x.meta.seq <= s.upto { entries.push(x.clone()) } }
+        entries.sort_by { x, y => x.meta.seq.cmp(y.meta.seq) }
+        if entries.len() == 0 { swaps.push(Swap { stream: s.stream.clone(), old: old.clone(), new: .None }); continue }
+        let first = out.slices.len()
+        out.add(s.stream, entries)
+        // One slice may have become more. All but the last are new pointers.
+        for k in first..out.slices.len() {
+            let n = segment_of("", out.slices[k])
+            swaps.push(Swap { stream: s.stream.clone(), old: old.clone(), new: .Some(move n) })
+        }
+    }
+    .Some((move out, move swaps))
+}
+
+/// Puts all events of a stream that are in the database, up to the last changed one, in packs.
+priv fn pack_hot(db: fdb.Pool, sp: Space, r: Replace, put: Vec<Entry>, gone: Set<u64>, archived: bool, mut out: Prepared) needs { fdb.Io, Archive } fails { StoreError } {
+    let all = put.clone()
+    let changed: Set<u64> = Set.new()
+    let last: u64 = 0
+    for x in put { let _ = changed.insert(x.meta.seq); last = std.num.max(last, x.meta.seq) }
+    let from = out.packed_to
+    while true {
+        let page = do_history(db, sp, r.stream, from, last, 100_000)?
+        if page.len() == 0 { break }
+        from = page[page.len() - 1].meta.seq
+        for x in page { if !gone.contains(x.meta.seq) && !changed.contains(x.meta.seq) { all.push(x.clone()) } }
+    }
+    all.sort_by { x, y => x.meta.seq.cmp(y.meta.seq) }
+    let i: u64 = 0
+    while i < all.len() {
+        let first = i
+        let bytes: u64 = 0
+        while i < all.len() && bytes < PACK_BYTES { bytes += put_bytes([all[i].clone()]); i += 1 }
+        let p = packing()
+        p.add(r.stream, all.view_of()[first..i].to_vec())
+        let name = pack_name(archived)?
+        store_pack(db, sp, name, p.finish())?
+        out.made.push(name.clone())
+        for s in p.slices { out.added.push(segment_of(name, s)) }
+    }
+    out.packed_to = last
+}
+
+priv fn encode_notices(kind: str, all: [(u64, Change, Route)]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_str(mut b, kind)
+    for x in all {
+        b.push_u64_le(x.0)
+        b.push(change_code(x.1))
+        put_str(mut b, x.2.consumer)
+        put_str(mut b, x.2.key)
+    }
+    b
+}
+
+priv fn decode_notices(d: [u8]) -> Option<(str, Vec<(u64, Change, Route)>)> {
+    let at: u64 = 0
+    let kind = take_str(d, mut at)?
+    let all: Vec<(u64, Change, Route)> = []
+    while at < d.len() {
+        let seq = take_u64(d, mut at)?
+        if at >= d.len() { return .None }
+        let change = change_of(d[at])
+        at += 1
+        let consumer = take_str(d, mut at)?
+        let key = take_str(d, mut at)?
+        all.push((seq, change, Route { consumer: move consumer, key: move key }))
+    }
+    .Some((move kind, move all))
+}
+
+/// Sends the notices that did not fit in the transaction that changed history.
+priv fn finish_jobs(db: fdb.Pool, sp: Space, stream: Option<str>) needs { fdb.Io, Archive } fails { StoreError } {
+    let all = at(sp, JOB, if stream is .Some(s) { [s.clone()] } else { [] })
+    let jobs = tx<Vec<fdb.Pair>>(db) { mut d, mut t => match move (try t.peek_range(mut d, inside(all))) { .Ok(p) => .Ok(.Ok(move p)), .Err(e) => .Err(move e) } }?
+    for j in jobs {
+        let i = names_at(sp)
+        let of = take_name(j.key, mut i)
+        let name = take_name(j.key, mut i)
+        // Gone when somebody else finished it.
+        let .Some(bytes) = read_pack(db, sp, name, 0, 0)? else { continue }
+        let (kind, notices) = decode_notices(bytes) ?? fail StoreError.Corrupt("cannot read the notices about $of")
+        let more = true
+        while more { more = tx<bool>(db) { mut d, mut t => try f_job(mut d, mut t, sp, of, name, kind, notices) }? }
+    }
+}
+
+priv fn f_job(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, stream: str, name: str, kind: str, all: Vec<(u64, Change, Route)>) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let job = at(sp, JOB, [stream.clone(), name.clone()])
+    let .Some(v) = t.get(mut d, job)? else { return .Ok(false) }
+    let from = fdb.counter(.Some(v)).to_u64()
+    let end = std.num.min(from + NOTICES, all.len())
+    let kinds = members(mut d, mut t, sp, kind)?
+    let added = adding(wall_ms())
+    for x in all.view_of()[from..end] { if kinds.contains(x.2.consumer) { enqueue(mut t, sp, mut added, x.2.consumer, x.2.key, stream, x.0, x.1) } }
+    announce(mut t, sp, added)
+    if end < all.len() { t.set(job, le(end)); return .Ok(true) }
+    t.clear(job)
+    set_garbage(mut t, sp, name, 0)
+    .Ok(false)
+}

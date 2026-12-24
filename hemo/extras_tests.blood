@@ -46,12 +46,9 @@ test "a log appends in order, once per id, and feeds taps" {
         assert send(CHAT, "1", Append { id: "room", items: ["hi", "there"] }) is .Ok(r) && r.version() == 2
         assert send(CHAT, "1", Append { id: "room", items: ["hi", "there"] }) is .Ok(r) && r.version() == 2
         assert send(CHAT, "2", Append { id: "room", items: ["bye"] }) is .Ok(r) && r.version() == 3
-        assert send(CHAT, "3", Append { id: "room", items: ["\u{0}"] }) is .Err(.Invalid(_))
-        // A backslash and then the letters is something else.
-        assert send(CHAT, "4", Append { id: "slash", items: ["\\u0000"] }) is .Ok(_)
         let got = events(CHAT, "room", 1)?
         assert got.len() == 2 && got[0].event == "there" && got[1].event == "bye"
-        assert std.text.join(heard("readers")?, " ") == "1=\"hi\"/New 2=\"there\"/New 3=\"bye\"/New 1=\"\\\\u0000\"/New"
+        assert std.text.join(heard("readers")?, " ") == "1=\"hi\"/New 2=\"there\"/New 3=\"bye\"/New"
         assert state(CHAT, "room")?.state.count == 3
     }
 }

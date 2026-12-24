@@ -1,0 +1,119 @@
+/// Installing and removing consumers.
+namespace hemo
+
+priv const BATCH: u64 = 2000
+
+priv fn put_member(mut t: fdb.Transaction, sp: Space, kind: str, consumer: str, i: Installation) {
+    t.set(at(sp, MEMBER, [kind.clone(), consumer.clone()]), std.bytes.of_str(std.json.encode<Installation>(i)))
+}
+
+priv fn read_member(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, consumer: str) -> Result<Option<Installation>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let .Some(v) = t.get(mut d, at(sp, MEMBER, [kind.clone(), consumer.clone()]))? else { return .Ok(.None) }
+    .Ok(.Some(json_of<Installation>(v, "consumer $consumer")?))
+}
+
+/// Every commit reads the consumers of its kinds, so one that does not know this one fails if it is not
+/// done yet.
+priv fn f_register(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, consumer: str) -> Result<Installed, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if (read_member(mut d, mut t, sp, kind, consumer)?)? is .Some(i) { return .Ok(if i.ready { .Open } else if i.closed { .Closed } else { .New }) }
+    put_member(mut t, sp, kind, consumer, Installation { ready: false, closed: false })
+    .Ok(.New)
+}
+
+priv fn f_open(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, consumer: str) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if (read_member(mut d, mut t, sp, kind, consumer)?)? is .None { return .Ok(()) }
+    put_member(mut t, sp, kind, consumer, Installation { ready: true, closed: false })
+    t.add(at(sp, BELL, []), 1)
+    .Ok(())
+}
+
+/// Closes a consumer, or with `forget` removes it, and ends its leases.
+priv fn f_shut(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str, forget: bool) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    for p in t.range(mut d, inside(at(sp, MEMBER, [])))? {
+        let i = names_at(sp)
+        let _ = take_name(p.key, mut i)
+        if take_name(p.key, mut i) != consumer { continue }
+        if forget { t.clear(p.key) } else { t.set(p.key, std.bytes.of_str(std.json.encode<Installation>(Installation { ready: false, closed: true }))) }
+    }
+    let slots = at(sp, SLOT, [consumer.clone()])
+    t.clear_range(slots, beyond(slots))
+    t.set_stamped_value(at(sp, CLOSED, [consumer.clone()]), b"", b"")
+    .Ok(())
+}
+
+priv fn do_shut(db: fdb.Pool, sp: Space, consumer: str, forget: bool) needs { fdb.Io } fails { StoreError } {
+    tx<()>(db) { mut d, mut t => try f_shut(mut d, mut t, sp, consumer, forget) }?
+    // What is added from here on is not touched: somebody may be filling it again already.
+    let closed = tx<Vec<u8>>(db) { mut d, mut t => match move (try t.get(mut d, at(sp, CLOSED, [consumer.clone()]))) { .Ok(v) => .Ok(.Ok(v ?? [])), .Err(e) => .Err(move e) } }?
+    let from = at(sp, QUEUE, [consumer.clone()])
+    while from.len() > 0 {
+        let begin = from.clone()
+        from = tx<Vec<u8>>(db) { mut d, mut t => try f_drop(mut d, mut t, sp, consumer, begin, closed) }?
+    }
+    if forget { tx<()>(db) { mut d, mut t => try f_forget(mut d, mut t, sp, consumer) }? }
+}
+
+/// Drops some deliveries that were there when the consumer was closed. Returns where to go on, or
+/// nothing at the end.
+priv fn f_drop(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str, begin: Vec<u8>, closed: Vec<u8>) -> Result<Vec<u8>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let found = t.peek_range(mut d, fdb.Range { begin: begin.clone(), end: beyond(at(sp, QUEUE, [consumer.clone()])), limit: BATCH })?
+    for p in found {
+        let x = read_item(p)
+        if std.bytes.cmp(x.id.view_of()[0..10], closed) is .Greater { continue }
+        let i = names_at(sp)
+        let _ = take_name(p.key, mut i)
+        let key = take_name(p.key, mut i)
+        drop_delivery(mut t, sp, consumer, key, x.stream, x.seq, x.id)
+    }
+    .Ok(if found.len() < BATCH { [] } else { fdb.key_after(found[found.len() - 1].key) })
+}
+
+/// The rest of a consumer that was removed, unless it is back.
+priv fn f_forget(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    for p in t.range(mut d, inside(at(sp, MEMBER, [])))? {
+        let i = names_at(sp)
+        let _ = take_name(p.key, mut i)
+        if take_name(p.key, mut i) == consumer { return .Ok(()) }
+    }
+    for letter in [WAITING, SLOT, COUNT, CLOSED] { t.clear_range(at(sp, letter, [consumer.clone()]), beyond(at(sp, letter, [consumer.clone()]))) }
+    .Ok(())
+}
+
+/// In parts: a long history does not fit in one transaction. Repeating a part changes nothing.
+priv fn do_refill(db: fdb.Pool, sp: Space, kind: str, consumer: str, stream: str, upto: u64, keys: Vec<(u64, str)>, change: Change) needs { fdb.Io } fails { StoreError } {
+    let all = keys.clone()
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    let from: u64 = 0
+    let after: u64 = 0
+    while true {
+        let end = std.num.min(from + BATCH, all.len())
+        let is_last = end == all.len()
+        let last = if is_last { upto } else { all[end - 1].0 }
+        let part: Vec<(u64, str)> = all.view_of()[from..end].to_vec()
+        let start = after + 1
+        tx<()>(db) { mut d, mut t => try f_refill(mut d, mut t, sp, kind, consumer, stream, start, last, is_last, part, change) }?
+        if is_last { break }
+        from = end
+        after = last
+    }
+}
+
+/// Replaces the deliveries from `from` to `upto`. The last part also puts later ones after these.
+priv fn f_refill(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, consumer: str, stream: str, from: u64, upto: u64, is_last: bool, keys: Vec<(u64, str)>, change: Change) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    // While it is closed, nobody acknowledges anything.
+    let .Some(i) = (read_member(mut d, mut t, sp, kind, consumer)?)? else { return .Err(.Conflict) }
+    if i.ready { return .Err(.Conflict) }
+    // Holds back commits to this stream, and others that fill the same, so the order stays right.
+    let head = at(sp, HEAD, [stream.clone()])
+    t.watch_out(head, fdb.key_after(head))
+    t.touch(head, fdb.key_after(head))
+    let old: Vec<Pending> = []
+    for p in pending(mut d, mut t, sp, stream, from, if is_last { std.u64.MAX } else { upto })? { if p.consumer == consumer { old.push(p.clone()) } }
+    let items = t.get_all(mut d, [with_id(at(sp, QUEUE, [consumer.clone(), p.key.clone()]), p.id) for p in old])?
+    let added = adding(wall_ms())
+    for p in old { drop_delivery(mut t, sp, consumer, p.key, stream, p.seq, p.id) }
+    for k in keys { enqueue(mut t, sp, mut added, consumer, k.1, stream, k.0, change) }
+    for i in 0..old.len() { if old[i].seq > upto && items[i] is .Some(v) { enqueue(mut t, sp, mut added, consumer, old[i].key, stream, old[i].seq, change_of(v[0])) } }
+    announce(mut t, sp, added)
+    .Ok(())
+}

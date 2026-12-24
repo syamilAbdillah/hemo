@@ -1,0 +1,304 @@
+/// The messages a client exchanges with FoundationDB 7.4. Field order is the wire format.
+namespace fdb
+
+priv const PROTOCOL: u64 = 0x0FDB00B074000000
+
+priv const OPEN_DATABASE_REQUEST: u32 = 214728
+priv const CLIENT_INFO: u32 = 5355080
+priv const READ_VERSION_REQUEST: u32 = 838566
+priv const READ_VERSION_REPLY: u32 = 15709388
+priv const LOCATIONS_REQUEST: u32 = 9144680
+priv const LOCATIONS_REPLY: u32 = 10636023
+priv const GET_REQUEST: u32 = 8454530
+priv const GET_REPLY: u32 = 1378929
+priv const RANGE_REQUEST: u32 = 6795746
+priv const RANGE_REPLY: u32 = 1783066
+priv const WATCH_REQUEST: u32 = 14747733
+priv const WATCH_REPLY: u32 = 3
+priv const COMMIT_REQUEST: u32 = 93948
+priv const COMMIT_REPLY: u32 = 14254927
+priv const PING_REQUEST: u32 = 4707015
+priv const VOID: u32 = 2010442
+
+/// Somewhere a request can be sent: a process, and which of its request streams.
+@derive(Copy, Eq)
+struct Endpoint { at: std.sys.SocketAddr, token: Uid }
+
+/// Streams that every process has under fixed tokens.
+priv fn well_known(at: std.sys.SocketAddr, index: u64) -> Endpoint { Endpoint { at, token: Uid { a: std.u64.MAX, b: index } } }
+
+priv const PING_STREAM: u64 = 1
+priv const OPEN_DATABASE_STREAM: u64 = 4
+
+/// An interface is sent as its first stream; the others are numbered from there.
+fn Endpoint.stream(e: Endpoint, index: u64) -> Endpoint {
+    let low = std.u32.wrapping_add((e.token.b & 0xFFFFFFFF).to_u32(), index.to_u32()).to_u64()
+    Endpoint { at: e.at, token: Uid { a: std.u64.wrapping_add(e.token.a, index << 32), b: (e.token.b & 0xFFFFFFFF00000000) | low } }
+}
+
+priv const LOCATIONS_STREAM: u64 = 2
+priv const RANGE_STREAM: u64 = 2
+priv const WATCH_STREAM: u64 = 10
+
+@derive(Eq, Show)
+priv struct Bounds { begin: Vec<u8>, end: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+priv enum Op { Set, ClearRange, Add, Min, StampedKey, StampedValue }
+
+priv struct Mutation { op: Op, a: Vec<u8>, b: Vec<u8> }
+
+priv fn op_code(o: Op) -> u8 { match o { .Set => 0, .ClearRange => 1, .Add => 2, .StampedKey => 14, .StampedValue => 15, .Min => 18 } }
+
+priv fn reply_to(id: Uid) -> Node { .Table([.Id(id)]) }
+
+priv fn no_span() -> Node { .Table([.Id(Uid { a: 0, b: 0 }), .U64(0), .U8(0)]) }
+
+priv fn no_tenant() -> Node { .Table([signed(-1), .Nothing]) }
+
+/// The first key after `key`.
+pub fn key_after(key: [u8]) -> Vec<u8> {
+    let next = key.to_vec()
+    next.push(0)
+    next
+}
+
+/// The first key that does not start with `prefix`.
+pub fn prefix_end(prefix: [u8]) -> Vec<u8> {
+    let end = prefix.to_vec()
+    while end.len() > 0 && end[end.len() - 1] == 255 { end.truncate(end.len() - 1) }
+    if end.len() == 0 { return [255] }
+    let last = end.len() - 1
+    end[last] += 1
+    end
+}
+
+priv fn is_single(begin: [u8], end: [u8]) -> bool { end.len() == begin.len() + 1 && end[begin.len()] == 0 && end[0..begin.len()] == begin }
+
+/// A range of one key goes without its begin, which the end already contains.
+priv fn put_range(begin: [u8], end: [u8]) -> (Node, Node) {
+    if is_single(begin, end) { (blob(end), .Blob([])) } else { (blob(begin), blob(end)) }
+}
+
+priv fn range_node(r: Bounds) -> Node {
+    let (a, b) = put_range(r.begin, r.end)
+    .Table([move a, move b])
+}
+
+priv fn read_range(d: [u8], t: Table) -> Bounds fails { Malformed } {
+    let begin = t.blob(d, 0)?
+    let end = t.blob(d, 1)?
+    if end.len() == 0 && begin.len() > 0 { return Bounds { begin: begin[0..begin.len() - 1].to_vec(), end: begin.to_vec() } }
+    Bounds { begin: begin.to_vec(), end: end.to_vec() }
+}
+
+priv fn address_node(a: std.sys.SocketAddr) -> Node {
+    let ip: Node = match a {
+        .V4 { ip, .. } => { let o = ip.octets(); Node.Choice { tag: 1, value: .U32((o[0].to_u32() << 24) | (o[1].to_u32() << 16) | (o[2].to_u32() << 8) | o[3].to_u32()) } }
+        .V6 { ip, .. } => { let o = ip.octets(); Node.Choice { tag: 2, value: .Id(Uid { a: std.bytes.load_u64_le(o, 0), b: std.bytes.load_u64_le(o, 8) }) } }
+    }
+    // The flags must be 0, for public: a coordinator that just started looks for the leader at the
+    // addresses in the first request it gets, on behalf of everybody.
+    .Table([.Table([move ip]), .U16(a.port()), .U16(0), flag(false)])
+}
+
+/// `None` for an address that only takes TLS.
+priv fn read_address(d: [u8], t: Table) -> Option<std.sys.SocketAddr> fails { Malformed } {
+    if t.u16(d, 2)? & 2 != 0 { return .None }
+    let port = t.u16(d, 1)?.to_u16()
+    let ip = t.table(d, 0)?
+    let .Some(c) = ip.choice(d, 0)? else { return .None }
+    let at = follow(d, c.1)?
+    if c.0 == 1 {
+        let x = u32_at(d, at)?.to_u32()
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([(x >> 24).to_u8(), ((x >> 16) & 255).to_u8(), ((x >> 8) & 255).to_u8(), (x & 255).to_u8()]), port))
+    }
+    within(d, at, 16)?
+    let o: [u8; 16] = [0u8; 16]
+    for i in 0..16 { o[i] = d[at + i] }
+    .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(o), port))
+}
+
+/// The endpoint in a request stream; `None` when it can only be reached over TLS.
+priv fn read_endpoint(d: [u8], stream: Table) -> Option<Endpoint> fails { Malformed } {
+    let e = stream.table(d, 0)?
+    let token = e.id(d, 1)?
+    let list = e.table(d, 0)?
+    if read_address(d, list.table(d, 0)?)? is .Some(at) { return .Some(Endpoint { at, token }) }
+    let .Some(second) = list.choice(d, 1)? else { return .None }
+    let .Some(at) = read_address(d, table_at(d, second.1)?)? else { return .None }
+    .Some(Endpoint { at, token })
+}
+
+/// The proxies to talk to.
+priv struct ClientInfo {
+    id: Uid
+    grv: Vec<Endpoint>
+    commit: Vec<Endpoint>
+    /// The cluster moved to these coordinators.
+    forward: Option<str>
+    /// TLS is needed to reach the proxies.
+    secured: bool
+}
+
+priv fn open_database(cluster_key: str, hosts: Vec<Coordinator>, known: Uid, reply: Uid) -> std.bytes.Bytes {
+    let addresses: Vec<Node> = []
+    let names: Vec<Node> = []
+    for h in hosts {
+        if h.address() is .Some(a) { addresses.push(address_node(a)) } else { names.push(.Table([blob(h.host), blob("${h.port}"), flag(false)])) }
+    }
+    encode(OPEN_DATABASE_REQUEST, .Table([
+        .List([]), .List([]), .Blob([]), .Id(known), blob(cluster_key), .List(move addresses), reply_to(reply), .List(move names), flag(false),
+    ]))
+}
+
+priv fn read_client_info(d: [u8], t: Table) -> ClientInfo fails { Malformed } {
+    let info = ClientInfo { id: t.id(d, 2)?, grv: [], commit: [], forward: .None, secured: false }
+    let grv = t.list(d, 0)?
+    for i in 0..grv.len {
+        let x = grv.table(d, i)?
+        if x.bool(d, 2)? { continue }
+        if read_endpoint(d, x.table(d, 3)?)? is .Some(e) { info.grv.push(e) } else { info.secured = true }
+    }
+    let commit = t.list(d, 1)?
+    for i in 0..commit.len {
+        let x = commit.table(d, i)?
+        if x.bool(d, 2)? { continue }
+        if read_endpoint(d, x.table(d, 3)?)? is .Some(e) { info.commit.push(e) } else { info.secured = true }
+    }
+    if t.choice(d, 3)? is .Some(c) { info.forward = .Some(std.text.from_utf8_lossy(blob_at(d, c.1)?)) }
+    info
+}
+
+priv const PRIORITY_DEFAULT: u32 = 134217728
+
+priv fn get_read_version(reply: Uid) -> std.bytes.Bytes {
+    encode(READ_VERSION_REQUEST, .Table([.U32(1), .U32(PRIORITY_DEFAULT), .List([]), .Nothing, reply_to(reply), no_span(), signed(-1)]))
+}
+
+/// The snapshot to read, and whether the database is locked.
+priv fn read_read_version(d: [u8], t: Table) -> (i64, bool) fails { Malformed } { (t.i64(d, 1)?, t.bool(d, 2)?) }
+
+/// `None` for `end` asks for the shard of one key.
+priv fn get_locations(begin: [u8], end: Option<Vec<u8>>, limit: i32, reverse: bool, reply: Uid) -> std.bytes.Bytes {
+    let to: Node = if end is .Some(e) { Node.Choice { tag: 1, value: blob(e) } } else { .Nothing }
+    encode(LOCATIONS_REQUEST, .Table([blob(begin), move to, signed32(limit), flag(reverse), reply_to(reply), no_span(), no_tenant(), signed(-2)]))
+}
+
+/// Keys that live together, and the storage servers that have them.
+priv struct Shard { keys: Bounds, servers: Vec<Endpoint> }
+
+priv fn read_locations(d: [u8], t: Table) -> Vec<Shard> fails { Malformed } {
+    let out: Vec<Shard> = []
+    let results = t.list(d, 0)?
+    for i in 0..results.len {
+        let pair = results.table(d, i)?
+        let servers: Vec<Endpoint> = []
+        let all = pair.list(d, 1)?
+        for k in 0..all.len {
+            let s = all.table(d, k)?
+            if s.bool(d, 5)? && read_endpoint(d, s.table(d, 2)?)? is .Some(e) { servers.push(e) }
+        }
+        out.push(Shard { keys: read_range(d, pair.table(d, 0)?)?, servers: move servers })
+    }
+    out
+}
+
+priv fn get_value(key: [u8], version: i64, reply: Uid) -> std.bytes.Bytes {
+    encode(GET_REQUEST, .Table([blob(key), signed(version), .Nothing, reply_to(reply), no_span(), no_tenant(), .Nothing]))
+}
+
+/// The error a storage server puts inside its reply.
+priv fn read_error(d: [u8], t: Table, slot: u64) -> Option<u64> fails { Malformed } {
+    let .Some(c) = t.choice(d, slot)? else { return .None }
+    .Some(table_at(d, c.1)?.u16(d, 0)?)
+}
+
+priv fn read_value(d: [u8], t: Table) -> Option<Vec<u8>> fails { Malformed } {
+    let .Some(c) = t.choice(d, 3)? else { return .None }
+    .Some(blob_at(d, c.1)?.to_vec())
+}
+
+priv fn first_at_or_after(key: [u8]) -> Node { .Table([blob(key), flag(false), signed32(1)]) }
+
+/// Keys in `[begin, end)`; a negative `limit` reads from the end.
+priv fn get_range(begin: [u8], end: [u8], version: i64, limit: i32, limit_bytes: i32, reply: Uid) -> std.bytes.Bytes {
+    encode(RANGE_REQUEST, .Table([
+        first_at_or_after(begin), first_at_or_after(end), signed(version), signed32(limit), signed32(limit_bytes), .Nothing, reply_to(reply), no_span(), no_tenant(), .Nothing,
+    ]))
+}
+
+@derive(Eq, Show)
+pub struct Pair { pub key: Vec<u8>, pub value: Vec<u8> }
+
+priv struct Page { pairs: Vec<Pair>, more: bool }
+
+priv fn read_page(d: [u8], t: Table) -> Page fails { Malformed } {
+    let data = t.blob(d, 3)?
+    let pairs: Vec<Pair> = []
+    if data.len() > 0 {
+        let at: u64 = 4
+        for _ in 0..u32_at(data, 0)? {
+            let key = take_blob(data, mut at)?.to_vec()
+            pairs.push(Pair { key: move key, value: take_blob(data, mut at)?.to_vec() })
+        }
+    }
+    Page { pairs: move pairs, more: t.bool(d, 5)? }
+}
+
+priv fn take_blob(d: [u8], mut at: u64) -> [u8] from { d } fails { Malformed } {
+    let len = u32_at(d, at)?
+    within(d, at + 4, len)?
+    let from = at + 4
+    at = from + len
+    d[from..from + len]
+}
+
+/// Answered when the value is no longer `value`.
+priv fn watch_value(key: [u8], value: Option<Vec<u8>>, version: i64, reply: Uid) -> std.bytes.Bytes {
+    let now: Node = if value is .Some(v) { Node.Choice { tag: 1, value: blob(v) } } else { .Nothing }
+    encode(WATCH_REQUEST, .Table([blob(key), move now, signed(version), .Nothing, .Nothing, reply_to(reply), no_span(), no_tenant()]))
+}
+
+priv fn mutation_node(m: Mutation) -> Node {
+    if m.op is .ClearRange {
+        let (a, b) = put_range(m.a, m.b)
+        return .Table([.U8(1), move a, move b])
+    }
+    .Table([.U8(op_code(m.op)), blob(m.a), blob(m.b)])
+}
+
+priv struct Writes { reads: Vec<Bounds>, writes: Vec<Bounds>, mutations: Vec<Mutation>, snapshot: i64 }
+
+priv fn commit_transaction(w: Writes, reply: Uid) -> std.bytes.Bytes {
+    let body: Node = .Table([
+        .List([range_node(r) for r in w.reads]), .List([range_node(r) for r in w.writes]), .List([mutation_node(m) for m in w.mutations]),
+        signed(w.snapshot), flag(false), flag(false), .Nothing, .Nothing,
+    ])
+    encode(COMMIT_REQUEST, .Table([
+        move body, reply_to(reply), .U32(0), .Nothing, .Nothing, .Nothing, no_span(), no_tenant(), .Blob([]),
+    ]))
+}
+
+/// Where a transaction is in the order of all commits.
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub version: u64, pub batch: u16 }
+
+/// The ten bytes that versionstamped keys and values get.
+pub fn Stamp.bytes(s: Stamp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10)
+    b.push_u64_be(s.version)
+    b.push_u16_be(s.batch)
+    b.into_vec()
+}
+
+/// `None` when the commit was refused without an error code.
+priv fn read_commit(d: [u8], t: Table) -> Option<Stamp> fails { Malformed } {
+    let version = t.i64(d, 0)?
+    if version < 0 { .None } else { .Some(Stamp { version: version.to_u64(), batch: t.u16(d, 1)?.to_u16() }) }
+}
+
+priv fn ping(reply: Uid) -> std.bytes.Bytes { encode(PING_REQUEST, .Table([reply_to(reply)])) }
+
+/// The answer to a ping.
+priv fn pong() -> std.bytes.Bytes { encode(0x02000000 | VOID, .Choice { tag: 2, value: .Table([]) }) }

@@ -1,0 +1,395 @@
+/// What only the store on FoundationDB can do wrong: long values, packs, and dying halfway. Needs
+/// TEST_FDB_CLUSTER, like the contract in `store_tests.blood`.
+namespace hemo
+
+priv fn text(n: u64, len: u64) -> str { "\"$n:${"x".repeat(len)}\"" }
+
+priv fn entry(stream: str, seq: u64, at_ms: u64, event: str) -> Entry {
+    Entry { meta: Meta { stream: stream.clone(), seq, at_ms, command_id: "c$seq", actor: "me", root: "r" }, event: event.clone() }
+}
+
+/// Commits events with `texts` for the consumers `a`, which gets a stream's events in order, and `b`.
+priv fn put(stream: str, expected: u64, at_ms: u64, texts: Vec<str>) needs { EventStore } fails { StoreError } {
+    let entries: Vec<Entry> = []
+    let routes: Vec<Vec<Route>> = []
+    for i in 0..texts.len() {
+        entries.push(entry(stream, expected + 1 + i, at_ms, texts[i]))
+        routes.push([Route { consumer: "a", key: stream.clone() }, Route { consumer: "b", key: "odd ${i % 2}" }])
+    }
+    EventStore.commit(Commit {
+        stream: stream.clone(), command_id: "c${expected + 1}", receipt: .Some(Receipt { command: "", recorded: [], rejected: .None })
+        known: [Known { kind: "k", consumers: ["a", "b"] }]
+        parts: [Part { kind: "k", stream: stream.clone(), expected, state_version: 1, state: text(expected, texts.len() * 1000), entries: move entries, routes: move routes }]
+    })?
+}
+
+/// By number and a short form of the text.
+priv fn brief(e: Entry) -> str { "${e.meta.seq}=${e.event.len()}/${std.hash.xxh64(std.bytes.of_str(e.event), 0) % 1000}" }
+
+priv fn read(stream: str, after: u64, upto: u64, limit: u64) -> str needs { EventStore } fails { StoreError } {
+    let out: Vec<str> = []
+    let from = after
+    while true {
+        let page = EventStore.history(stream, from, upto, limit)?
+        if page.len() == 0 { break }
+        for e in page { out.push(brief(e)) }
+        from = page[page.len() - 1].meta.seq
+    }
+    std.text.join(out, " ")
+}
+
+priv fn version(stream: str) -> u64 needs { EventStore } fails { StoreError } { EventStore.load([stream.clone()], "")?.instances[0].version }
+
+/// Handles all that waits, and lists it by key.
+priv fn handled(consumer: str) -> str needs { EventStore } fails { StoreError } {
+    let out: Vec<str> = []
+    while EventStore.claim(consumer, ClaimOptions { limit: 7 })? is .Some(b) {
+        for d in b.items { out.push("${b.key} ${d.meta.stream} ${std.text.show(d.change)} ${brief(Entry { meta: d.meta.clone(), event: d.event.clone() })}") }
+        EventStore.ack(b, 0, b.items.len(), 0)?
+    }
+    // Keys take turns, but the order within one counts.
+    out.sort_by { x, y => x[0..x.find(" k/") ?? 0].cmp(y[0..y.find(" k/") ?? 0]) }
+    std.text.join(out, "; ")
+}
+
+priv fn offload_all(days: u64) -> u64 needs { EventStore } fails { StoreError } {
+    let n: u64 = 0
+    loop {
+        let moved = EventStore.offload(days)?
+        if moved == 0 { break n }
+        n += moved
+        continue
+    }
+}
+
+/// The same things in the same order for the same seed, on any store. Returns all that it saw, and how
+/// many events went to the archive.
+priv fn scenario(seed: u64, steps: u64) -> (Vec<str>, u64) needs { EventStore } fails { StoreError } {
+    let log: Vec<str> = []
+    let moved: u64 = 0
+    let d = Dice { x: seed * 7919 + 1 }
+    let start = EventStore.load(["none"], "")?.now_ms - 40 * 86_400_000
+    for c in ["a", "b"] { let _ = EventStore.register("k", c)?; EventStore.open("k", c)? }
+    for step in 0..steps {
+        let stream = "k/${d.roll(3)}"
+        let now = version(stream)?
+        let what = d.roll(20)
+        if what < 9 || now == 0 {
+            let texts: Vec<str> = []
+            for _ in 0..1 + d.roll(6) { let size = match d.roll(12) { 0 => 200_000u64, 1 => 90_000, 2 => 0, _ => 300 }; texts.push(text(step, d.roll(size + 1))) }
+            put(stream, now, start + step * 40 * 86_400_000 / steps, texts)?
+        } else if what < 11 {
+            let c = if d.roll(2) == 0 { "a" } else { "b" }
+            log.push("$step drain $c: ${handled(c)?}")
+        } else if what < 13 {
+            // Only what everybody handled moves. The number is not logged: nobody may notice.
+            log.push("$step drain: ${handled("a")?}; ${handled("b")?}")
+            moved += offload_all(d.roll(30))?
+        } else if what < 17 {
+            let r = Replace { kind: "k", stream: stream.clone(), expected: now, state_version: 1, state: text(step, 10), remove: [], put: [], notify: [], forget: d.roll(4) == 0, after: if d.roll(3) == 0 { ["a"] } else { [] } }
+            let grown = d.roll(5) == 0
+            let all: Vec<Entry> = []
+            while true {
+                let page = EventStore.history(stream, if all.len() == 0 { 0 } else { all[all.len() - 1].meta.seq }, now, 50)?
+                if page.len() == 0 { break }
+                for e in page { all.push(e.clone()) }
+            }
+            for e in all {
+                let route = Route { consumer: "a", key: stream.clone() }
+                match d.roll(5) {
+                    0 => { r.remove.push(e.meta.seq); r.notify.push((e.meta.seq, .Removed, route)) }
+                    1 => { r.put.push(Entry { meta: e.meta.clone(), event: text(step, if grown { 300_000 } else { 50 }) }); r.notify.push((e.meta.seq, .Rewritten, route)) }
+                    _ => {}
+                }
+            }
+            log.push("$step replace $stream: ${EventStore.replace(r)?}")
+        } else if what == 17 {
+            EventStore.close("a")?
+            for s in 0..3 {
+                let keys: Vec<(u64, str)> = []
+                let name = "k/$s"
+                let upto = version(name)?
+                let after: u64 = 0
+                while true {
+                    let page = EventStore.history(name, after, upto, 100)?
+                    if page.len() == 0 { break }
+                    for e in page { keys.push((e.meta.seq, name.clone())) }
+                    after = page[page.len() - 1].meta.seq
+                }
+                EventStore.refill("k", "a", name, upto, keys, .Replayed)?
+            }
+            EventStore.open("k", "a")?
+        } else if what == 18 {
+            let from = d.roll(now + 1)
+            log.push("$step read $stream: ${read(stream, from, from + d.roll(now + 2), 1 + d.roll(9))?}")
+        } else {
+            log.push("$step seen: ${EventStore.seen("a", stream, d.roll(now + 1))?}")
+            let _ = EventStore.prune(d.roll(30))?
+        }
+    }
+    for lag in EventStore.status()? { log.push("${lag.name} waits for ${lag.waiting}") }
+    for s in 0..3 { log.push("$s at ${version("k/$s")?}: ${read("k/$s", 0, 1_000_000, 50)?}") }
+    log.push(handled("a")?)
+    log.push(handled("b")?)
+    for lag in EventStore.status()? { log.push("${lag.name} waits for ${lag.waiting}") }
+    (move log, moved)
+}
+
+test "random work gives the same on FoundationDB as in memory" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("random") else { return }
+        let total: u64 = 0
+        for seed in 1..13 {
+            let (expected, _) = provide { EventStore.Memory } { scenario(seed, 60)? }
+            let (got, moved) = if seed % 4 == 0 {
+                provide { Archive.Off, EventStore.Foundation(FoundationConfig { space: "${config.space}/$seed", ..config.clone() }) } { scenario(seed, 60)? }
+            } else {
+                provide { Archive.Memory, EventStore.Foundation(FoundationConfig { space: "${config.space}/$seed", ..config.clone() }) } { scenario(seed, 60)? }
+            }
+            for i in 0..expected.len() { if got[i] != expected[i] { assert "seed $seed: ${got[i]}" == expected[i] } }
+            total += moved
+        }
+        assert total > 500
+    }
+}
+
+priv struct Objects { all: Map<str, Vec<u8>>, dice: Dice, fails: bool }
+
+priv enum Mishap { None, Before, After }
+
+/// Keeps objects where a test can see them. When told to, half of what is asked fails, sometimes only
+/// after it was done.
+priv layer Archive.Spy(o: Shared<Mutex<Objects>>): Archive {
+    fn is_on() -> bool { true }
+    fn put(name: str, bytes: [u8]) -> () fails { StoreError } {
+        let copy = bytes.to_vec()
+        let m = o.with_mutex { mut o => mishap(mut o) }
+        if m is .Before { fail StoreError.Backend("archive") }
+        o.with_mutex { mut o => o.all.insert(name.clone(), copy.clone()) }
+        if m is .After { fail StoreError.Backend("archive") }
+    }
+    fn get(name: str, from: u64, len: u64) -> Option<Vec<u8>> fails { StoreError } {
+        if o.with_mutex({ mut o => mishap(mut o) }) is .None {} else { fail StoreError.Backend("archive") }
+        let found = o.with_mutex { mut o => o.all.get_cloned(name) }
+        if found is .Some(v) && len > 0 { .Some(v.view_of()[from..from + len].to_vec()) } else { found }
+    }
+    fn remove(name: str) -> () fails { StoreError } {
+        let m = o.with_mutex { mut o => mishap(mut o) }
+        if m is .Before { fail StoreError.Backend("archive") }
+        o.with_mutex { mut o => { let _ = o.all.remove(name) } }
+        if m is .After { fail StoreError.Backend("archive") }
+    }
+}
+
+priv fn mishap(mut o: Objects) -> Mishap { if !o.fails { .None } else { match o.dice.roll(4) { 0 => .Before, 1 => .After, _ => .None } } }
+
+priv fn objects() -> Shared<Mutex<Objects>> { Shared.new_mutex<Objects>(Objects { all: Map.new(), dice: Dice { x: 12345 }, fails: false }) }
+
+/// Everything under one letter in a store's space.
+priv fn keys_under(config: FoundationConfig, letter: u8) -> Vec<fdb.Pair> needs { fdb.Io } fails { StoreError, fdb.Error } {
+    let sp = space_of(config)?
+    let db = fdb.open_pool(config.cluster, fdb.Options {})?
+    defer fdb.Pool.close(move db)
+    db.run<Vec<fdb.Pair>> { mut d, mut t => try t.peek_range(mut d, inside(at(sp, letter, []))) }?
+}
+
+/// Every pointer has its object. Without `spare`, every object also has a pointer.
+priv fn check_objects(config: FoundationConfig, o: Shared<Mutex<Objects>>, spare: bool) needs { fdb.Io, std.test.Asserts } fails { StoreError, fdb.Error } {
+    let names = o.with_mutex { mut o => o.all.keys_view().to_vec() }
+    let used: Set<str> = Set.new()
+    for p in keys_under(config, SEGMENT)? { let s = read_segment("", p)?; let _ = used.insert(s.pack.clone()) }
+    for n in used.items_view() { assert names.contains(n) }
+    if !spare { assert names.len() == used.len() }
+}
+
+/// The streams that any object has events of.
+priv fn archived(o: Shared<Mutex<Objects>>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for v in o.with_mutex({ mut o => o.all.values_view().to_vec() }) { for s in slices_of(v) ?? [] { let _ = out.insert(s.stream.clone()) } }
+    out
+}
+
+priv const LONG_AGO: u64 = 1_600_000_000_000
+
+test "events move to packs, change there, and leave nothing behind" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("packs") else { return }
+        let o = objects()
+        defer Shared.release_mutex(move o)
+        provide { Archive.Spy(o), EventStore.Foundation(config) } {
+            for s in 0..30 { for i in 0..3 { put("k/$s", i * 2, LONG_AGO + i * 86_400_000, [text(s, 100), text(s, 200)])? } }
+            put("k/new", 0, wall_ms(), [text(1, 1)])?
+            let before = read("k/7", 0, 100, 4)?
+            assert offload_all(30)? == 180
+            assert keys_under(config, EVENT)?.len() == 1 && keys_under(config, DAY)?.len() == 1
+            // Together, so that small streams do not each cost a request.
+            assert o.with_mutex({ mut o => o.all.len() }) == 1
+            check_objects(config, o, false)?
+            assert read("k/7", 0, 100, 4)? == before && read("k/7", 2, 4, 9)? == "${before.split(" ")[2]} ${before.split(" ")[3]}"
+            // More after the pack: history goes on where it ends.
+            put("k/7", 6, LONG_AGO, [text(7, 7)])?
+            assert read("k/7", 0, 100, 4)?.starts_with(before) && EventStore.history("k/7", 6, 7, 10)?.len() == 1
+
+            let erase = Replace { kind: "k", stream: "k/7", expected: 7, state_version: 1, state: "", remove: [1, 2, 3, 4, 5, 6, 7], put: [], notify: [], forget: true, after: [] }
+            assert archived(o).contains("k/7") && EventStore.replace(erase)?
+            assert !archived(o).contains("k/7") && read("k/7", 0, 100, 9)? == "" && read("k/8", 0, 100, 9)? != ""
+            check_objects(config, o, false)?
+            // Something new in a gap below events that are packed.
+            assert EventStore.replace(Replace { stream: "k/8", expected: 6, remove: [2, 3], ..erase.clone() })?
+            assert EventStore.replace(Replace { stream: "k/8", expected: 7, remove: [], put: [entry("k/8", 3, LONG_AGO, text(3, 3))], ..erase.clone() })?
+            let seqs: Vec<u64> = [e.meta.seq for e in EventStore.history("k/8", 0, 100, 100)?]
+            assert seqs == [1, 3, 4, 5, 6]
+            check_objects(config, o, false)?
+        }
+    }
+}
+
+test "an archive that fails loses nothing" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("failing") else { return }
+        let o = objects()
+        defer Shared.release_mutex(move o)
+        provide { Archive.Spy(o), EventStore.Foundation(config) } {
+            for c in ["a", "b"] { let _ = EventStore.register("k", c)?; EventStore.open("k", c)? }
+            let d = Dice { x: 99 }
+            let now: Vec<Vec<str>> = [[], [], []]
+            let versions: Vec<u64> = [0, 0, 0]
+            let moved: u64 = 0
+            for step in 0..120 {
+                let s = d.roll(3)
+                let stream = "k/$s"
+                put(stream, versions[s], LONG_AGO, [text(step, d.roll(400))])?
+                versions[s] += 1
+                now[s].push(brief(entry(stream, versions[s], 0, EventStore.history(stream, versions[s] - 1, versions[s], 1)?[0].event)))
+                let _ = (handled("a")?, handled("b")?)
+                o.with_mutex { mut o => o.fails = true }
+                moved += EventStore.offload(30) ?? 0
+                // A change either happens or does not, also when it fails.
+                let gone = d.roll(versions[s]) + 1
+                let done = try EventStore.replace(Replace { kind: "k", stream: stream.clone(), expected: versions[s], state_version: 1, state: "", remove: [gone], put: [], notify: [], forget: false, after: [] })
+                o.with_mutex { mut o => o.fails = false }
+                if version(stream)? > versions[s] { versions[s] += 1; now[s] = [x.clone() for x in now[s] if !x.starts_with("$gone=")] } else { assert !(done is .Ok(true)) }
+                check_objects(config, o, true)?
+                for i in 0..3 { assert read("k/$i", 0, 10_000, 9)? == std.text.join(now[i], " ") }
+            }
+            assert moved > 20
+            // Deliveries of events in packs wait for the archive, and that does not count as an attempt.
+            EventStore.close("a")?
+            EventStore.refill("k", "a", "k/0", versions[0], [(e.meta.seq, "k/0") for e in EventStore.history("k/0", 0, 10_000, 1)?], .Replayed)?
+            EventStore.open("k", "a")?
+            o.with_mutex { mut o => o.fails = true }
+            let failures: u64 = 0
+            while (try EventStore.claim("a", ClaimOptions { limit: 1, claims: 1 })) is .Err(_) { failures += 1; nap(1050) }
+            assert failures < 20 && EventStore.status()?[0].parked == 0
+            o.with_mutex { mut o => o.fails = false }
+            // What was left behind goes when its time has come.
+            let sp = space_of(config)?
+            let db = fdb.open_pool(config.cluster, fdb.Options {})?
+            defer fdb.Pool.close(move db)
+            let left = keys_under(config, GARBAGE)?
+            db.run<()> { mut _d, mut t => { for g in left { t.set(g.key, le(1)) }; .Ok(()) } }?
+            sweep(db, sp)?
+            check_objects(config, o, false)?
+            assert keys_under(config, GARBAGE)?.len() == 0
+        }
+    }
+}
+
+test "changes too large for one transaction" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("large") else { return }
+        provide { Archive.Off, EventStore.Foundation(config) } {
+            let n: u64 = 0
+            // More than 10 MB, in many commits.
+            while n < 60 { put("k/x", n, wall_ms(), [text(n, 250_000) for _ in 0..10])?; n += 10 }
+            for c in ["a", "b"] { let _ = EventStore.register("k", c)?; EventStore.open("k", c)? }
+            let all = EventStore.history("k/x", 0, 60, 1000)?
+            // One read returns about 4 MB; the rest follows.
+            assert all.len() < 60 && read("k/x", 0, 60, 1000)?.split(" ").len() == 60
+            let r = Replace { kind: "k", stream: "k/x", expected: 60, state_version: 1, state: text(0, 400_000), remove: [4], put: [], notify: [], forget: false, after: [] }
+            for i in 1..61 { if i != 4 { r.put.push(entry("k/x", i, wall_ms(), text(i, 260_000))) } }
+            // More notices than fit as well.
+            for _ in 0..400 { for i in 1..61 { r.notify.push((i, .Rewritten, Route { consumer: "a", key: "k/x" })) } }
+            assert EventStore.replace(r)?
+            put("k/x", 61, wall_ms(), ["1"])?
+            let seqs: Vec<str> = read("k/x", 0, 100, 1000)?.split(" ")
+            assert seqs.len() == 60 && seqs[0].starts_with("1=26000") && seqs[59].starts_with("62=1/")
+            assert EventStore.load(["k/x"], "")?.instances[0].state is .Some(_) && keys_under(config, JOB)?.len() == 0
+            for lag in EventStore.status()? { if lag.name == "a" { assert lag.waiting == 24_001 } }
+            // Closing drops them in parts.
+            EventStore.close("a")?
+            for lag in EventStore.status()? { if lag.name == "a" { assert lag.waiting == 0 && !lag.ready } }
+            assert keys_under(config, PENDING)?.len() == 1
+        }
+    }
+}
+
+test "a program that dies after a change still tells everybody" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("dies") else { return }
+        provide { Archive.Off } {
+            provide { EventStore.Foundation(config) } {
+                for c in ["a", "b"] { let _ = EventStore.register("k", c)?; EventStore.open("k", c)? }
+                put("k/x", 0, wall_ms(), ["1"])?
+                assert handled("a")? != "" && handled("b")? != ""
+            }
+            let sp = space_of(config)?
+            let r = Replace { kind: "k", stream: "k/x", expected: 1, state_version: 1, state: "", remove: [], put: [], notify: [(1, .Rewritten, Route { consumer: "a", key: "k/x" }) for _ in 0..NOTICES + 5], forget: false, after: [] }
+            let db = fdb.open_pool(config.cluster, fdb.Options {})?
+            defer fdb.Pool.close(move db)
+            let p = Option<Prepared>.Some(prepare(db, sp, r, 0, [], 0)?)
+            let done = tx<Replaced>(db) { mut d, mut t => try f_replace(mut d, mut t, sp, r, p) }?
+            assert done is .Done(true) && keys_under(config, JOB)?.len() == 1
+            provide { EventStore.Foundation(config) } { assert EventStore.status()?[0].waiting == NOTICES + 5 }
+            assert keys_under(config, JOB)?.len() == 0
+        }
+    }
+}
+
+test "receipts and timers go when nobody needs them" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("prune") else { return }
+        provide { Archive.Off, EventStore.Foundation(config) } {
+            put("k/x", 0, 1, ["1"])?
+            let at = EventStore.load(["k/x"], "")?.now_ms + 60_000
+            assert EventStore.schedule("k", "t", "1", at, "r")? && EventStore.schedule("k", "u", "1", at, "r")?
+            EventStore.commit(Commit { stream: "k/x", command_id: "t@$at", receipt: .Some(Receipt { command: "", recorded: [], rejected: .Some("no") }), known: [], parts: [] })?
+            assert EventStore.unschedule("k", "u")?
+            nap(5)
+            assert EventStore.prune(1)? == 0
+            // The timer that waits can still send its command.
+            assert EventStore.prune(0)? == 2 && EventStore.load(["k/x"], "t@$at")?.receipt is .Some(_)
+            assert EventStore.unschedule("k", "t")?
+            nap(5)
+            assert EventStore.prune(0)? == 2 && EventStore.prune(0)? == 0 && EventStore.load(["k/x"], "t@$at")?.receipt is .None
+            assert keys_under(config, AGED)?.len() == 0 && keys_under(config, TIMER)?.len() == 0 && keys_under(config, DUE)?.len() == 0 && keys_under(config, RECEIPT)?.len() == 0
+        }
+    }
+}
+
+test "names with zero bytes, or that begin with each other, stay apart" {
+    provide { std.sys.Host } {
+        let .Some(config) = on_foundation("names") else { return }
+        provide { Archive.Memory, EventStore.Foundation(config) } {
+            let names = ["k/a", "k/a\u{0}", "k/a\u{0}b", "k/a\u{0}\u{0}", "k/ab", "k/é\u{ffff}"]
+            for c in ["a", "b"] { let _ = EventStore.register("k", c)?; EventStore.open("k", c)? }
+            for i in 0..names.len() { put(names[i], 0, LONG_AGO, ["$i", "$i"])? }
+            let found: Vec<str> = []
+            while EventStore.next_stream("k", if found.len() == 0 { "" } else { found[found.len() - 1] })? is .Some(r) { found.push(r.stream.clone()) }
+            assert found.len() == names.len()
+            for n in names { assert found.contains(n) && EventStore.history(n, 0, std.u64.MAX, 99)?.len() == 2 }
+            // A timer for never, next to a kind whose name goes on.
+            assert EventStore.schedule("t", "x", "1", std.u64.MAX, "")? && EventStore.schedule("t\u{0}", "x", "2", 1, "")?
+            assert EventStore.claim_due("t", 1000, 3)? is .None && EventStore.claim_due("t\u{0}", 1000, 3)? is .Some(x) && x.command == "2"
+            assert EventStore.unschedule("t", "x")? && !EventStore.unschedule("t", "x")?
+            while EventStore.claim("a", ClaimOptions {})? is .Some(b) {
+                for x in b.items { assert x.meta.stream == b.key }
+                EventStore.ack(b, 0, b.items.len(), 0)?
+            }
+            assert handled("b")? != "" && offload_all(1)? == 12
+            for i in 0..names.len() { let all = EventStore.history(names[i], 0, 9, 9)?; assert all.len() == 2 && all[0].event == "$i" && all[0].meta.stream == names[i] }
+            let long = "k/${"x".repeat(12_000)}"
+            assert version(long)? == 0 && (try put(long, 0, 1, ["1"])) is .Err(.Invalid(_))
+        }
+    }
+}

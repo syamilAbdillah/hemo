@@ -1,0 +1,39 @@
+/// Where events go that are too old to keep in the database.
+///
+/// Objects are written once and never changed. Losing one loses events, so it must be as durable as the
+/// database. A bucket that keeps old versions also keeps what `erase` removed: turn that off.
+namespace hemo
+
+pub service Archive {
+    /// False keeps all events in the database.
+    fn is_on() -> bool;
+    /// Returns once the object is safe.
+    fn put(name: str, bytes: [u8]) -> () fails { StoreError };
+    /// `len` bytes starting at `from`; `None` if there is no such object. With `len` 0, all of it.
+    fn get(name: str, from: u64, len: u64) -> Option<Vec<u8>> fails { StoreError };
+    /// Also when it is already gone.
+    fn remove(name: str) -> () fails { StoreError };
+}
+
+/// Keeps all events in the database.
+pub layer Archive.Off: Archive {
+    fn is_on() -> bool { false }
+    fn put(_name: str, _bytes: [u8]) -> () fails { StoreError } { fail StoreError.Invalid("there is no archive") }
+    fn get(_name: str, _from: u64, _len: u64) -> Option<Vec<u8>> fails { StoreError } { fail StoreError.Invalid("there are events in an archive: provide it") }
+    fn remove(_name: str) -> () fails { StoreError } { fail StoreError.Invalid("there are events in an archive: provide it") }
+}
+
+/// For tests: nothing survives the process.
+pub layer Archive.Memory: Archive {
+    let all: Shared<Mutex<Map<str, Vec<u8>>>> = Shared.new_mutex<Map<str, Vec<u8>>>(Map.new())
+    fn is_on() -> bool { true }
+    fn put(name: str, bytes: [u8]) -> () {
+        let copy = bytes.to_vec()
+        all.with_mutex { mut m => m.insert(name.clone(), copy.clone()) }
+    }
+    fn get(name: str, from: u64, len: u64) -> Option<Vec<u8>> {
+        let found = all.with_mutex { mut m => m.get_cloned(name) }
+        if found is .Some(v) && len > 0 { .Some(v.view_of()[from..from + len].to_vec()) } else { found }
+    }
+    fn remove(name: str) -> () { all.with_mutex { mut m => { let _ = m.remove(name) } } }
+}

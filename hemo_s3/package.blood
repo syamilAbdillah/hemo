@@ -1,0 +1,11 @@
+/// Keeps Hemo's old events in S3, or anything that speaks its protocol.
+Package {
+    name: "hemo_s3"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "hemo", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

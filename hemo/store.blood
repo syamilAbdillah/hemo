@@ -88,7 +88,7 @@ pub enum Change {
 }
 
 @derive(Eq, Show)
-pub struct Delivery { pub id: u64, pub change: Change, pub meta: Meta, pub event: str }
+pub struct Delivery { pub id: str, pub change: Change, pub meta: Meta, pub event: str }
 
 /// The oldest deliveries of one key, leased to one worker.
 @derive(Eq, Show)
@@ -190,7 +190,8 @@ pub enum Installed {
 pub service EventStore {
     /// The instances, and the receipt kept with the first, from one snapshot.
     fn load(streams: Vec<str>, command_id: str) -> Loaded fails { StoreError };
-    /// Events with `after < seq <= upto`, oldest first, at most `limit`. Numbers can have gaps.
+    /// Events with `after < seq <= upto`, oldest first, at most `limit`. Numbers can have gaps. There can
+    /// be more when it returns fewer than `limit`, but not when it returns none.
     fn history(stream: str, after: u64, upto: u64, limit: u64) -> Vec<Entry> fails { StoreError };
     /// Events, states, receipt and deliveries, all or nothing. `Conflict` if any `expected` is stale.
     fn commit(c: Commit) -> () fails { StoreError };
@@ -249,6 +250,9 @@ pub service EventStore {
     /// Removes some receipts and finished timers older than `days` that no waiting delivery or timer
     /// can still need. Returns how many; 0 when done.
     fn prune(days: u64) -> u64 fails { StoreError };
+    /// Moves some events that are older than `days` and that every consumer has handled to the
+    /// `Archive`. Returns how many; 0 when done. Nothing else notices, except that reading them takes longer.
+    fn offload(days: u64) -> u64 fails { StoreError };
     /// Returns when something was committed or after `max_ms`. Only a hint: always claim afterwards.
     fn wait(max_ms: u64) -> () fails { StoreError };
 

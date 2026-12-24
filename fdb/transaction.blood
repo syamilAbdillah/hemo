@@ -1,0 +1,284 @@
+/// Transactions: reads from one snapshot, and writes that all happen or none.
+namespace fdb
+
+/// Reads do not see the transaction's own writes. Give the same `Database` to every call.
+pub struct Transaction {
+    priv version: Option<i64>
+    priv reads: Vec<Bounds>
+    priv writes: Vec<Bounds>
+    priv mutations: Vec<Mutation>
+    priv size: u64
+}
+
+pub const MAX_KEY: u64 = 10_000
+pub const MAX_VALUE: u64 = 100_000
+/// All keys and values of a transaction together.
+pub const MAX_TRANSACTION: u64 = 10_000_000
+
+pub fn begin() -> Transaction { Transaction { version: .None, reads: [], writes: [], mutations: [], size: 0 } }
+
+/// Forgets everything, as if just begun.
+pub fn Transaction.reset(mut t: Transaction) { t = begin() }
+
+/// The snapshot this transaction reads, about a million per second.
+pub fn Transaction.version(mut t: Transaction, mut db: Database) -> u64 needs { Io } fails { Error } { snapshot(mut t, mut db)?.to_u64() }
+
+priv fn snapshot(mut t: Transaction, mut db: Database) -> i64 needs { Io } fails { Error } {
+    if t.version is .Some(v) { return v }
+    let until = db.deadline()
+    let v = db.read_version(until)?
+    t.version = .Some(v)
+    v
+}
+
+priv fn only(key: [u8]) -> Bounds { Bounds { begin: key.to_vec(), end: key_after(key) } }
+
+/// The value of `key`. The commit fails if somebody else changed it in between.
+pub fn Transaction.get(mut t: Transaction, mut db: Database, key: [u8]) -> Option<Vec<u8>> needs { Io } fails { Error } {
+    let all = t.get_all(mut db, [key.to_vec()])?
+    all.pop() catch { std.NotFound { .. } => .None }
+}
+
+/// The values of many keys, in the time of one. The commit fails if any changed.
+pub fn Transaction.get_all(mut t: Transaction, mut db: Database, keys: Vec<Vec<u8>>) -> Vec<Option<Vec<u8>>> needs { Io } fails { Error } {
+    let out = t.peek_all(mut db, keys)?
+    for k in keys { t.reads.push(only(k)) }
+    out
+}
+
+/// Like `get_all`, but others may change the keys before the commit.
+pub fn Transaction.peek_all(mut t: Transaction, mut db: Database, keys: Vec<Vec<u8>>) -> Vec<Option<Vec<u8>>> needs { Io } fails { Error } {
+    let version = snapshot(mut t, mut db)?
+    let until = db.deadline()
+    db.values(keys, version, until)?
+}
+
+/// Keys from `begin` up to but not including `end`.
+pub struct Range {
+    pub begin: Vec<u8>
+    pub end: Vec<u8>
+    /// At most this many pairs.
+    pub limit: u64 = 18446744073709551615
+    /// Stop after about this many bytes.
+    pub bytes: u64 = 18446744073709551615
+    /// From the last key to the first.
+    pub reverse: bool = false
+}
+
+pub fn Range.prefix(p: [u8]) -> Range { Range { begin: p.to_vec(), end: prefix_end(p) } }
+
+/// The pairs in a range. The commit fails if one of them changed, or a key was added among them.
+pub fn Transaction.range(mut t: Transaction, mut db: Database, r: Range) -> Vec<Pair> needs { Io } fails { Error } {
+    let (pairs, rest) = scan(mut t, mut db, r)?
+    let from = r.begin.clone()
+    let to = r.end.clone()
+    if rest is .Some(edge) { if r.reverse { from = move edge } else { to = move edge } }
+    if less(from, to) { t.reads.push(Bounds { begin: move from, end: move to }) }
+    pairs
+}
+
+/// Like `range`, but others may change it before the commit.
+pub fn Transaction.peek_range(mut t: Transaction, mut db: Database, r: Range) -> Vec<Pair> needs { Io } fails { Error } { scan(mut t, mut db, r)?.0 }
+
+/// Also where it stopped, if that was before the end of the range.
+priv fn scan(mut t: Transaction, mut db: Database, r: Range) -> (Vec<Pair>, Option<Vec<u8>>) needs { Io } fails { Error } {
+    let version = snapshot(mut t, mut db)?
+    let out: Vec<Pair> = []
+    let bytes: u64 = 0
+    let left = Bounds { begin: r.begin.clone(), end: r.end.clone() }
+    while less(left.begin, left.end) {
+        if out.len() >= r.limit || bytes >= r.bytes { return (move out, .Some(if r.reverse { left.end } else { left.begin })) }
+        let until = db.deadline()
+        let (pairs, next) = db.page(left, r.limit - out.len(), r.reverse, version, until)?
+        for p in pairs { bytes += p.key.len() + p.value.len() }
+        out.append_move(move pairs)
+        let .Some(edge) = next else { break }
+        if r.reverse { left.end = move edge } else { left.begin = move edge }
+    }
+    (move out, .None)
+}
+
+/// Makes the commit fail if somebody changes a key in the range, without reading it.
+pub fn Transaction.watch_out(mut t: Transaction, begin: [u8], end: [u8]) { t.reads.push(Bounds { begin: begin.to_vec(), end: end.to_vec() }) }
+
+/// Makes others that read the range fail, without changing it.
+pub fn Transaction.touch(mut t: Transaction, begin: [u8], end: [u8]) { t.writes.push(Bounds { begin: begin.to_vec(), end: end.to_vec() }) }
+
+priv fn write(mut t: Transaction, op: Op, move a: Vec<u8>, move b: Vec<u8>) {
+    t.size += a.len() + b.len()
+    t.mutations.push(Mutation { op, a: move a, b: move b })
+}
+
+pub fn Transaction.set(mut t: Transaction, key: [u8], value: [u8]) {
+    t.writes.push(only(key))
+    write(mut t, .Set, key.to_vec(), value.to_vec())
+}
+
+pub fn Transaction.clear(mut t: Transaction, key: [u8]) { t.clear_range(key, key_after(key)) }
+
+pub fn Transaction.clear_range(mut t: Transaction, begin: [u8], end: [u8]) {
+    if !less(begin, end) { return }
+    t.touch(begin, end)
+    write(mut t, .ClearRange, begin.to_vec(), end.to_vec())
+}
+
+/// Adds to a counter: 8 bytes, little-endian. Transactions that only add never conflict.
+pub fn Transaction.add(mut t: Transaction, key: [u8], by: i64) {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(by.cast_unsigned())
+    t.writes.push(only(key))
+    write(mut t, .Add, key.to_vec(), b.into_vec())
+}
+
+/// Keeps the smaller of what is there and `value`, also without conflicts. An absent one is `value`.
+pub fn Transaction.min(mut t: Transaction, key: [u8], value: u64) {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(value)
+    t.writes.push(only(key))
+    write(mut t, .Min, key.to_vec(), b.into_vec())
+}
+
+/// What `add` keeps; an absent counter is 0.
+pub fn counter(value: Option<Vec<u8>>) -> i64 {
+    if value is .Some(v) && v.len() == 8 { std.bytes.load_u64_le(v, 0).cast_signed() } else { 0 }
+}
+
+priv fn stamped(before: [u8], after: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(before.len() + after.len() + 14)
+    b.push_bytes(before)
+    b.resize(before.len() + 10, 255)
+    b.push_bytes(after)
+    b.push_u32_le(before.len().to_u32())
+    b.into_vec()
+}
+
+/// Sets `before + stamp + after`, where the stamp (see `Stamp.bytes`) grows with every commit.
+pub fn Transaction.set_stamped_key(mut t: Transaction, before: [u8], after: [u8], value: [u8]) { write(mut t, .StampedKey, stamped(before, after), value.to_vec()) }
+
+/// Sets `key` to `before + stamp + after`.
+pub fn Transaction.set_stamped_value(mut t: Transaction, key: [u8], before: [u8], after: [u8]) {
+    t.writes.push(only(key))
+    write(mut t, .StampedValue, key.to_vec(), stamped(before, after))
+}
+
+/// About how many bytes the commit will send.
+pub fn Transaction.size(t: Transaction) -> u64 { t.size }
+
+priv fn overlap(t: Transaction) -> Option<Vec<u8>> {
+    for w in t.writes { for r in t.reads { if less(w.begin, r.end) && less(r.begin, w.end) { return .Some(if less(w.begin, r.begin) { r.begin.clone() } else { w.begin.clone() }) } } }
+    .None
+}
+
+/// Commits, and starts a new transaction. `None` if there was nothing to write.
+///
+/// On `COMMIT_UNKNOWN_RESULT` the writes may or may not have happened, but will not happen any more.
+pub fn Transaction.commit(mut t: Transaction, mut db: Database) -> Option<Stamp> needs { Io } fails { Error } {
+    if t.writes.len() == 0 && t.mutations.len() == 0 { t.reset(); return .None }
+    for m in t.mutations {
+        let slack: u64 = if m.op is .StampedKey | .StampedValue { 14 } else { 0 }
+        if m.a.len() > MAX_KEY + slack { fail Error.Code(2102) }
+        if m.b.len() > if m.op is .ClearRange { MAX_KEY } else { MAX_VALUE + slack } { fail Error.Code(2103) }
+    }
+    if t.size > MAX_TRANSACTION { fail Error.Code(2101) }
+    let version = snapshot(mut t, mut db)?
+    // A key that is both read and written lets us find out, or decide, what became of a lost commit.
+    let own = overlap(t) ?? own_key(db.wires.fresh())
+    t.reads.push(only(own))
+    t.writes.push(only(own))
+    let done = std.mem.replace(mut t, begin())
+    let until = db.deadline()
+    let sent = Writes { reads: move done.reads, writes: move done.writes, mutations: move done.mutations, snapshot: version }
+    match send_commit(mut db, sent, until)? {
+        .Done(s) => .Some(s)
+        .Refused(code) => fail Error.Code(code)
+        .Unknown => {
+            settle(mut db, own)?
+            fail Error.Code(COMMIT_UNKNOWN_RESULT)
+        }
+    }
+}
+
+priv fn own_key(id: Uid) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\xFF/SC/")
+    b.push_u64_le(id.a)
+    b.push_u64_le(id.b)
+    b.into_vec()
+}
+
+priv enum Sent { Done(Stamp), Refused(u64), Unknown }
+
+/// Sends a commit once. Only when it surely was not sent does it go to another proxy.
+priv fn send_commit(mut db: Database, w: Writes, until: u64) -> Sent needs { Io } fails { Error } {
+    let attempt: u64 = 0
+    while true {
+        let to = pick_commit(mut db, until)?
+        let reply = db.wires.fresh()
+        let sent = try { db.wires.send(to, reply, commit_transaction(w, reply))?; true } catch { Error.Unreachable(_) => false, e => fail e }
+        if sent { return finish_commit(mut db, to, reply, until)? }
+        db.info = .None
+        if std.sys.Clock.now() >= until { fail Error.Unreachable("no proxy took the commit in time") }
+        db.back_off(attempt)?
+        attempt += 1
+    }
+    .Unknown
+}
+
+priv fn finish_commit(mut db: Database, to: Endpoint, reply: Uid, until: u64) -> Sent needs { Io } fails { Error } {
+    while true {
+        match db.wires.wait(reply, std.num.min(until, std.sys.Clock.now() + 2000 * MS))? {
+            .Answered(d) => {
+                let result: Result<Sent, Malformed> = try {
+                    match answer(d, COMMIT_REPLY)? {
+                        .Value(t) => .Ok(if read_commit(d, t)? is .Some(s) { Sent.Done(s) } else { Sent.Refused(NOT_COMMITTED) })
+                        .Failed(code) => .Ok(if code == COMMIT_UNKNOWN_RESULT || code == 1030 || code == BROKEN_PROMISE { db.info = .None; Sent.Unknown } else { Sent.Refused(code) })
+                    }
+                } catch { m => .Err(m) }
+                return match move result { .Ok(s) => s, .Err(_) => .Unknown }
+            }
+            .Lost => { db.info = .None; return .Unknown }
+            .Waiting => {
+                // Slow, or no longer in charge: then it will never answer.
+                try { discover(mut db, until)? } catch { Error.Unreachable(_) => {}, e => fail e }
+                let current = false
+                if db.info is .Some(info) { for e in info.commit { if e == to { current = true } } }
+                if !current || std.sys.Clock.now() >= until { db.wires.forget(reply); return .Unknown }
+            }
+        }
+    }
+    .Unknown
+}
+
+/// Commits something that conflicts with the lost transaction, so that it can no longer happen.
+priv fn settle(mut db: Database, key: [u8]) needs { Io } fails { Error } {
+    let until = db.deadline()
+    let attempt: u64 = 0
+    while std.sys.Clock.now() < until {
+        let version = db.read_version(until)?
+        if send_commit(mut db, Writes { reads: [only(key)], writes: [only(key)], mutations: [], snapshot: version }, until)? is .Done(_) { return }
+        db.back_off(attempt)?
+        attempt += 1
+    }
+    fail Error.Unreachable("a commit was sent, and the cluster stopped answering")
+}
+
+/// Runs `body` and commits, again from the start as long as others interfere. After a commit with
+/// an unknown result `body` also runs again, so it must be able to see that it already happened.
+///
+/// ```blood
+/// db.run<u64> { mut db, mut t => try move_money(mut db, mut t, from, to) }?
+/// ```
+pub fn Database.run<T>(mut db: Database, body: |mut Database, mut Transaction| -> Result<T, Error>) -> T needs { Io } fails { Error } {
+    let until = db.deadline()
+    loop (attempt: u64 = 0) {
+        let t = begin()
+        let result = body(mut db, mut t)
+        if result is .Ok(_) { if (try t.commit(mut db)) is .Err(e) { result = .Err(e) } }
+        match move result {
+            .Ok(value) => break value
+            .Err(e) => if !e.is_retryable() || std.sys.Clock.now() >= until { fail e }
+        }
+        db.back_off(attempt)?
+        continue(attempt + 1)
+    }
+}

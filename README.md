@@ -1,15 +1,20 @@
 # Hemo
 
-Event-sourced aggregates and policies for Blood, on Postgres. Inspired by
+Event-sourced aggregates and policies for Blood, on FoundationDB. Inspired by
 [Alchemy Domain](https://alchemy.run/domain/), without Durable Objects.
 
 Hemo stores events and delivers each of them, at least once, to everyone who asked for it. Read models
 are yours: in Postgres, DynamoDB, a CSV file or whatever suits the question.
 
-Two packages to install:
+FoundationDB holds what is in use: states, recent events and what waits for whom. Old events can move to
+S3, where a gigabyte costs a fraction. Reading history works the same, wherever an event is.
+
+What there is to install:
 
 - `hemo/`: the framework. Start with `core.blood`, the traits a domain implements.
+- `hemo_s3/`: old events in an S3 bucket. Optional.
 - `hemo_web/`: any model as an HTTP API, and a typed client for it. Optional.
+- `fdb/`: a FoundationDB client in Blood, without the C library. `hemo` uses it, and so can you.
 
 And one to read, `examples/bank/`:
 
@@ -23,27 +28,42 @@ And one to read, `examples/bank/`:
 ## Install
 
 Paste this into your `package.blood`, then run `blood pkg lock`. Blood gives a package from outside
-only the access you list, which is why the grants are there. `pg` is for the connection settings.
+only the access you list, which is why the grant is there.
 
 ```blood
     deps: [
         Dep { name: "hemo", source: .Git { url: "https://github.com/syamilAbdillah/hemo", tag: "v0.1.0", path: "hemo" }, caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
-        Grant { via: ["pg", "tls"], caps: [.Fs] }
-        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["hemo", "fdb"], caps: [.Clock, .Net, .Random] }
     ]
 ```
 
-For HTTP, add these too:
+Then provide the store. `cluster` is what is in the file `fdb.cluster` of your FoundationDB, version 7.4:
+
+```blood
+provide { hemo.Archive.Off, hemo.EventStore.Foundation(hemo.FoundationConfig { cluster }) } { .. }
+```
+
+For S3 or HTTP, add these, and one or both of the two after them:
+
+```blood
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+```
+
+```blood
+        Dep { name: "hemo_s3", source: .Git { url: "https://github.com/syamilAbdillah/hemo", tag: "v0.1.0", path: "hemo_s3" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
 
 ```blood
         Dep { name: "hemo_web", source: .Git { url: "https://github.com/syamilAbdillah/hemo", tag: "v0.1.0", path: "hemo_web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-
-        Grant { via: ["hemo_web", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["hemo_web", "http", "schedule"], caps: [.Clock] }
 ```
+
+`examples/bank/main.blood` shows the layers for S3 that go in place of `hemo.Archive.Off`.
 
 In a workspace, the grants go in `workspace.blood`.
 
@@ -51,8 +71,10 @@ In a workspace, the grants go in `workspace.blood`.
 
 ```sh
 blood build domain.main -o examples/bank/domain && cd examples/bank
-export DATABASE_URL="postgres://user@127.0.0.1:5432/mydb?sslmode=disable"
-./domain migrate && ./domain install
+docker run -d --name fdb --network host -e FDB_NETWORKING_MODE=host foundationdb/foundationdb:7.4.8
+docker exec fdb fdbcli --exec "configure new single ssd"
+export FDB_CLUSTER="docker:docker@127.0.0.1:4500"
+./domain install
 ./domain worker &
 ./domain open ann c1
 ./domain deposit ann c2 100
@@ -78,6 +100,7 @@ export DATABASE_URL="postgres://user@127.0.0.1:5432/mydb?sslmode=disable"
 | Make personal data unreadable | `seal`, `open_sealed`, `shred` | `vault.blood` |
 | Put it together, once | `Model` | `model.blood` |
 | Measure and trace | `EventStore.Observed`, `metrics` | `observe.blood` |
+| Move old events to S3 | `EventStore.offload`, `Archive`, `hemo_s3` | `store.blood`, `archive.blood` |
 | Test | `story`, `explore`, `Relation` with `simulate` | `testing.blood` |
 
 Only an aggregate's `decide` makes events, and a command answers with its version or a rejection, never
@@ -98,7 +121,7 @@ hemo.consume("summaries", o, { _key, d => account.summarize(d) })?      // in th
 
 - **Skip what it has.** An event can come twice, also late, from a worker that was thought dead. Keep the
   last `seq` of each stream next to the data, and check it in the same transaction or statement that
-  writes: `.. ON CONFLICT (id) DO UPDATE .. WHERE s.seq < EXCLUDED.seq`. Checking first and writing after
+  writes. In SQL: `.. ON CONFLICT (id) DO UPDATE .. WHERE s.seq < EXCLUDED.seq`. Checking first and writing after
   is not enough. Without transactions, as in a CSV file, write `stream` and `seq` along and drop repeats
   when reading.
 - **Combine streams when reading.** Events come in order within a stream and in any order between them.
@@ -120,17 +143,16 @@ hemo.consume("summaries", o, { _key, d => account.summarize(d) })?      // in th
 | Taps, with `consume`, and `Flow.step` | At least once: skip by `seq` as above, or pass the stream and number, or `f.key(..)`, on as the idempotency key |
 | Order | By `seq` within a stream; none between streams. An event that fails holds back the rest of its stream |
 
-They hold as long as Postgres keeps what it confirmed. For the loss of a disk, use synchronous
-replication. A sender must repeat a command with the same id until it gets an answer.
+They hold as long as FoundationDB keeps what it confirmed. For the loss of a disk, run it with `double`
+or `triple` redundancy. A sender must repeat a command with the same id until it gets an answer.
 
 ## Deploying
 
-1. `domain migrate`
-2. Roll out the new version everywhere, workers too.
-3. `domain install`
+1. Roll out the new version everywhere, workers too.
+2. `domain install`
 
-Order matters in step 3: from then on, a process that does not know a new consumer cannot send
-commands, since its events would be lost. Run all three before the first command ever, as policies, and
+The order matters: from then on, a process that does not know a new consumer cannot send
+commands, since its events would be lost. Do both before the first command ever, as policies, and
 taps that start `Now`, only see events committed after they are installed.
 
 | Change | How |
@@ -150,15 +172,30 @@ taps that start `Now`, only see events committed after they are installed.
 - `serve` listens on this machine only and speaks plain HTTP: put a proxy with TLS in front.
 - `serve` stops when the database is gone, so a supervisor must restart it too.
 - Schedule `domain prune DAYS`. Keep more days than any client may take to repeat a command.
-- Connect directly or through a session pooler; `LISTEN` does not work with transaction pooling.
+- Keep the clocks of all machines in step, with NTP: leases and scheduled commands go by them.
+- FoundationDB needs `fdbbackup` for backups. A backup has pointers to packs in S3, and those that a later
+  `rewrite`, `erase` or `compact` replaced are gone from there.
+
+### Old events in S3
+
+- Schedule `domain offload DAYS`. It moves events that are older and that every consumer has handled, many
+  streams together in packs of about 4 MB, compressed. States stay in the database, so commands are as
+  fast as before; only reading old history asks S3.
+- From then on, every process needs the bucket: one without it fails when it meets an event that moved.
+- Give each `space` a bucket or prefix of its own, and turn off versioning and object locks: they keep
+  what `erase` removed.
+- Changing an event in a pack writes the whole pack anew, so `erase` and `rewrite` cost more there. The old
+  pack goes at once. One that was written by a process that died goes with the first `prune` or `offload` an
+  hour later, so run `prune` after an `erase` that must leave nothing.
 
 ## Limits
 
-- Blood is pre-alpha, and its TLS and password authentication are unaudited. Keep the database on the
-  same host or a private network, and let something else encrypt the connection.
-- The Postgres client has no read timeout. If the network drops silently, a worker can hang until it
-  is restarted; its work moves to others when the lease ends.
-- One connection per process, so one command or request at a time. Run more processes, or add a pool.
+- Blood is pre-alpha, and its cryptography is unaudited.
+- The connection to FoundationDB is not encrypted: `fdb` does not support TLS yet. Keep both on a private
+  network. `https` to S3 uses Blood's own TLS, which is unaudited as well.
+- `fdb` speaks the protocol of FoundationDB 7.4, which changes with every minor version.
+- One commit can have at most 10 MB, and take 5 seconds. An event or a state can be as large as that.
+- Rewriting or erasing one stream fails when more than about ten thousand of its deliveries still wait.
 - The encryption in `vault.blood` uses Blood's own unaudited cryptography.
 - Sessions are signed, not stored: one cannot be taken back before it ends.
 - Watching is server-sent events that look at the database every 200 ms, not WebSocket. A browser's
@@ -169,11 +206,17 @@ taps that start `Now`, only see events committed after they are installed.
 
 ## Testing
 
-`blood test` runs everything in memory. Set `TEST_DATABASE_URL` to a throwaway database to run the store
-contract on Postgres too. `examples/bank/crash.sh` needs `blood build domain.main -o examples/bank/domain`
-and Postgres' own tools: it starts a throwaway server, runs the store contract on it, then kills workers
-and the server under load and checks that every amount still adds up, in the projection too.
+`blood test` runs in memory what it can. Set these to run the rest, against throwaway servers only:
+
+| Variable | Such as |
+|---|---|
+| `TEST_FDB_CLUSTER` | `docker:docker@127.0.0.1:4500` |
+| `TEST_S3_URL`, `TEST_S3_KEY`, `TEST_S3_SECRET` | `http://127.0.0.1:9000/test`, and its credentials |
+
+`examples/bank/crash.sh` needs Docker and `blood build domain.main -o examples/bank/domain`. It starts a
+FoundationDB and an S3 server, then kills workers and both servers under load, while events move to S3, and
+checks that every amount still adds up, in the projection too.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `fdb/NOTICE` lists the work of others in `fdb/`.

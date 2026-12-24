@@ -1,0 +1,212 @@
+/// How the store's data is laid out in FoundationDB. Every key is the space, a letter, and then names
+/// and numbers that sort like the values they stand for.
+namespace hemo
+
+/// A stream's version and state. More `PARTS` follow a value that is too long for one key.
+priv const HEAD: u8 = 's'
+/// By stream and number: one event.
+priv const EVENT: u8 = 'e'
+/// By stream and the last number in it: a `Segment` of older events in a pack.
+priv const SEGMENT: u8 = 'o'
+/// By stream: goes up whenever stored events are moved or changed.
+priv const REVISION: u8 = 'h'
+/// By day and stream: there may be events of that day outside packs.
+priv const DAY: u8 = 'a'
+/// By name: a pack that may be deleted from a certain time on.
+priv const GARBAGE: u8 = 'g'
+/// By name and part: a pack kept in the database.
+priv const BLOB: u8 = 'b'
+/// By stream and command id.
+priv const RECEIPT: u8 = 'r'
+/// By time: what `prune` may remove, a receipt or a finished timer.
+priv const AGED: u8 = 'x'
+/// By kind and name: an installed consumer.
+priv const MEMBER: u8 = 'c'
+/// By consumer, key and commit order: a delivery.
+priv const QUEUE: u8 = 'q'
+/// By stream, number, consumer and commit order: the same delivery.
+priv const PENDING: u8 = 'i'
+/// By consumer and key: when the oldest delivery was added. May be there without any.
+priv const WAITING: u8 = 'w'
+/// By consumer and key: the lease. Only while there is one, or something failed.
+priv const SLOT: u8 = 'k'
+/// By consumer: how many deliveries wait.
+priv const COUNT: u8 = 'n'
+/// By consumer: when it was closed.
+priv const CLOSED: u8 = 'z'
+/// By stream and pack: notices that did not fit in the transaction that changed history.
+priv const JOB: u8 = 'j'
+/// By kind and id.
+priv const TIMER: u8 = 't'
+/// By kind, time and id: a timer that is not finished.
+priv const DUE: u8 = 'd'
+/// By subject; empty once shredded.
+priv const VAULT: u8 = 'v'
+/// Changes when there is something new to claim.
+priv const BELL: u8 = 'l'
+priv const LAYOUT: u8 = 'm'
+
+priv struct Space { prefix: Vec<u8> }
+
+/// The key for some names. A zero byte ends each; one inside a name becomes 00 FF.
+priv fn at(sp: Space, letter: u8, names: Vec<str>) -> Vec<u8> {
+    let k = sp.prefix.clone()
+    k.push(letter)
+    for n in names {
+        for b in std.bytes.of_str(n) { k.push(b); if b == 0 { k.push(255) } }
+        k.push(0)
+    }
+    k
+}
+
+/// The largest number in a key. A larger one would begin with FF, and after a name that would look like
+/// the rest of a longer name.
+priv const MOST: u64 = 72057594037927935
+
+priv fn num(move k: Vec<u8>, n: u64) -> Vec<u8> {
+    let out = move k
+    out.push_u64_be(std.num.min(n, MOST))
+    out
+}
+
+/// Everything below a key, and the key itself.
+priv fn inside(k: [u8]) -> fdb.Range { fdb.Range { begin: k.to_vec(), end: beyond(k) } }
+
+/// The first key after all of those below `k`. No name or number starts with FF.
+priv fn beyond(k: [u8]) -> Vec<u8> {
+    let end = k.to_vec()
+    end.push(255)
+    end
+}
+
+/// Reads a key from `at`.
+priv fn take_name(k: [u8], mut at: u64) -> str {
+    let out: Vec<u8> = []
+    while at < k.len() {
+        let b = k[at]
+        at += 1
+        if b == 0 {
+            if at < k.len() && k[at] == 255 { at += 1 } else { break }
+        }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn take_num(k: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = (n << 8) | if at + i < k.len() { k[at + i].to_u64() } else { 0 } }
+    at += 8
+    n
+}
+
+/// Where the names start.
+priv fn names_at(sp: Space) -> u64 { sp.prefix.len() + 1 }
+
+priv const PART: u64 = 90_000
+
+/// Writes a value of any length: the number of parts, then the first; the others under the key plus
+/// their number. With `fresh` there was nothing before.
+priv fn put_big(mut t: fdb.Transaction, key: [u8], value: [u8], fresh: bool) {
+    if !fresh { t.clear_range(key, beyond(key)) }
+    let parts = std.num.max<u64>((value.len() + PART - 1) / PART, 1)
+    for i in 0..parts {
+        let piece = value[i * PART..std.num.min(value.len(), (i + 1) * PART)]
+        let v: Vec<u8> = []
+        if i == 0 { v.push_u16_le(parts.to_u16()) }
+        v.append_move(piece.to_vec())
+        t.set(if i == 0 { key.to_vec() } else { part_key(key, i) }, v)
+    }
+}
+
+priv fn part_key(key: [u8], i: u64) -> Vec<u8> {
+    let k = key.to_vec()
+    k.push_u16_be(i.to_u16())
+    k
+}
+
+priv fn parts_of(first: [u8]) -> u64 { if first.len() < 2 { 1 } else { first[0].to_u64() | (first[1].to_u64() << 8) } }
+
+/// Reads values written by `put_big`. With `guard` the commit fails if one changes.
+priv fn get_big(mut d: fdb.Database, mut t: fdb.Transaction, keys: Vec<Vec<u8>>, guard: bool) -> Vec<Option<Vec<u8>>> needs { fdb.Io } fails { fdb.Error } {
+    let first = if guard { t.get_all(mut d, keys)? } else { t.peek_all(mut d, keys)? }
+    let more: Vec<Vec<u8>> = []
+    for i in 0..keys.len() { if first[i] is .Some(v) { for p in 1..parts_of(v) { more.push(part_key(keys[i], p)) } } }
+    let rest = if more.len() == 0 { [] } else { t.peek_all(mut d, more)? }
+    let out: Vec<Option<Vec<u8>>> = []
+    let at: u64 = 0
+    for f in first {
+        let .Some(v) = f else { out.push(.None); continue }
+        let whole = v.view_of()[2..].to_vec()
+        for _ in 1..parts_of(v) { if rest[at] is .Some(x) { whole.append_copy(x) }; at += 1 }
+        out.push(.Some(move whole))
+    }
+    out
+}
+
+priv fn put_str(mut b: Vec<u8>, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.append_move(std.bytes.of_str(s))
+}
+
+priv fn take_str(d: [u8], mut at: u64) -> Option<str> {
+    if d.len() < at + 4 { return .None }
+    let len = std.bytes.load_u32_le(d, at).to_u64()
+    if d.len() - at - 4 < len { return .None }
+    let from = at + 4
+    at = from + len
+    try { .Some(std.text.from_utf8_slice(d[from..from + len])?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn take_u64(d: [u8], mut at: u64) -> Option<u64> {
+    if d.len() < at + 8 { return .None }
+    at += 8
+    .Some(std.bytes.load_u64_le(d, at - 8))
+}
+
+/// An event without what its key says.
+priv fn put_entry(mut b: Vec<u8>, x: Entry) {
+    b.push_u64_le(x.meta.at_ms)
+    put_str(mut b, x.meta.command_id)
+    put_str(mut b, x.meta.actor)
+    put_str(mut b, x.meta.root)
+    put_str(mut b, x.event)
+}
+
+priv fn take_entry(stream: str, seq: u64, d: [u8], mut at: u64) -> Option<Entry> {
+    let at_ms = take_u64(d, mut at)?
+    let command_id = take_str(d, mut at)?
+    let actor = take_str(d, mut at)?
+    let root = take_str(d, mut at)?
+    let event = take_str(d, mut at)?
+    .Some(Entry { meta: Meta { stream: stream.clone(), seq, at_ms, command_id: move command_id, actor: move actor, root: move root }, event: move event })
+}
+
+priv fn read_entry(stream: str, seq: u64, d: [u8]) -> Result<Entry, StoreError> {
+    let at: u64 = 0
+    if take_entry(stream, seq, d, mut at) is .Some(x) { .Ok(x) } else { damaged("event $seq of $stream") }
+}
+
+priv fn damaged<T>(what: str) -> Result<T, StoreError> { .Err(.Corrupt("cannot read $what")) }
+
+priv fn json_of<T: std.Json>(d: [u8], what: str) -> Result<T, StoreError> {
+    match move (try std.json.decode<T>(std.text.from_utf8_lossy(d))) { .Ok(v) => .Ok(move v), .Err(_) => damaged(what) }
+}
+
+/// One stream's version and state, as `put_big` keeps them.
+priv struct Head { version: u64, state_version: u64, state: str }
+
+priv fn put_head(mut t: fdb.Transaction, sp: Space, stream: str, h: Head, fresh: bool) {
+    let b: Vec<u8> = []
+    b.push_u64_le(h.version)
+    b.push_u64_le(h.state_version)
+    b.append_move(std.bytes.of_str(h.state))
+    put_big(mut t, at(sp, HEAD, [stream.clone()]), b, fresh)
+}
+
+priv fn read_head(d: [u8]) -> Option<Head> {
+    let at: u64 = 0
+    let version = take_u64(d, mut at)?
+    let state_version = take_u64(d, mut at)?
+    .Some(Head { version, state_version, state: std.text.from_utf8_lossy(d[at..]) })
+}

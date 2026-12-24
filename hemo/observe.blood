@@ -109,7 +109,7 @@ pub layer Metrics.Memory: Metrics {
 /// everything done, one OTLP/JSON line each, which the OpenTelemetry Collector's `otlpjsonfile`
 /// receiver reads. An empty `traces` writes none; a file that cannot be written is ignored.
 ///
-/// `provide { hemo.EventStore.Postgres(config), hemo.Metrics.Memory, hemo.EventStore.Observed("shop", "traces.jsonl") } { .. }`
+/// `provide { hemo.Archive.Off, hemo.EventStore.Foundation(config), hemo.Metrics.Memory, hemo.EventStore.Observed("shop", "traces.jsonl") } { .. }`
 pub layer EventStore.Observed(service: str, traces: str): EventStore needs { EventStore, Metrics, std.sys.Clock, std.sys.Fs } {
     fn started() -> u64 { std.sys.Clock.now() }
     fn note(n: Note) -> () {

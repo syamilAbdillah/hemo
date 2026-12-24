@@ -1,0 +1,41 @@
+/// Connections for a program that does several things at once.
+namespace fdb
+
+/// More than this many idle connections are closed.
+priv const IDLE: u64 = 8
+
+/// Opens a connection when all are in use, so nobody waits for another one's transaction.
+pub linear struct Pool {
+    priv cluster: str
+    priv options: Options
+    priv idle: Shared<Mutex<Vec<Database>>>
+}
+
+pub fn open_pool(cluster: str, options: Options) -> Pool needs { Io } fails { Error } {
+    let first = open(cluster, options)?
+    let idle = Vec.new_linear<Database>()
+    idle.push_linear(move first)
+    Pool { cluster: cluster.clone(), options, idle: Shared.new_mutex<Vec<Database>>(move idle) }
+}
+
+pub fn Pool.close(move p: Pool) needs { Io } {
+    let Pool { idle, .. } = move p
+    Shared.release_mutex_with(move idle) { move all => Vec.drain_with(move all) { move d => d.close() } }
+}
+
+fn Pool.take(p: Pool) -> Database needs { Io } fails { Error } {
+    let got = p.idle.with_mutex { mut all => try all.pop_linear() }
+    match move got { .Ok(d) => d, .Err(_) => open(p.cluster, p.options)? }
+}
+
+fn Pool.give_back(p: Pool, move d: Database) needs { Io } {
+    let extra = p.idle.with_mutex { mut all => if all.len() < IDLE { all.push_linear(move d); Option<Database>.None } else { Option<Database>.Some(move d) } }
+    if move extra is .Some(d) { d.close() }
+}
+
+/// `Database.run` on a connection that nobody else uses meanwhile.
+pub fn Pool.run<T>(p: Pool, body: |mut Database, mut Transaction| -> Result<T, Error>) -> T needs { Io } fails { Error } {
+    let d = p.take()?
+    defer p.give_back(move d)
+    d.run<T> { mut x, mut t => body(mut x, mut t) }?
+}

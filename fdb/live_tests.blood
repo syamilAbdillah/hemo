@@ -1,0 +1,242 @@
+/// Against a real cluster, when `TEST_FDB_CLUSTER` has its connection string. Uses keys under `fdb-test/`.
+namespace fdb
+
+priv fn test_db() -> Option<Database> needs { Io, std.sys.Env } fails { Error } {
+    let .Some(cluster) = std.sys.Env.var("TEST_FDB_CLUSTER") else { return .None }
+    .Some(open(cluster, Options {})?)
+}
+
+priv fn k(s: str) -> Vec<u8> { std.bytes.of_str("fdb-test/$s") }
+
+priv fn clean(mut db: Database, prefix: str) needs { Io } fails { Error } {
+    db.run<()> { mut _db, mut t => { t.clear_range(k(prefix), prefix_end(k(prefix))); .Ok(()) } }?
+}
+
+test "sets, reads and clears" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        clean(mut db, "basic/")?
+        let t = begin()
+        t.set(k("basic/a"), b"1")
+        t.set(k("basic/b"), b"")
+        let first = t.commit(mut db)?
+        assert first.is_some()
+        let all = t.get_all(mut db, [k("basic/a"), k("basic/b"), k("basic/c")])?
+        assert all == [Option.Some(std.bytes.of_str("1")), .Some([]), .None]
+        t.clear(k("basic/a"))
+        t.commit(mut db)?
+        assert t.get(mut db, k("basic/a"))?.is_none()
+    }
+}
+
+test "a commit fails when something it read has changed" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        clean(mut db, "conflict/")?
+        let (a, b, c) = (begin(), begin(), begin())
+        let _ = a.get(mut db, k("conflict/x"))?
+        let _ = b.peek_all(mut db, [k("conflict/x")])?
+        let _ = c.range(mut db, Range.prefix(k("conflict/")))?
+        db.run<()> { mut _db, mut t => { t.set(k("conflict/x"), b"new"); .Ok(()) } }?
+        a.set(k("conflict/a"), b"a")
+        b.set(k("conflict/b"), b"b")
+        c.set(k("conflict/c"), b"c")
+        assert (try a.commit(mut db)) == Result.Err(Error.Code(NOT_COMMITTED))
+        assert (try b.commit(mut db)).is_ok()
+        assert (try c.commit(mut db)) == Result.Err(Error.Code(NOT_COMMITTED))
+    }
+}
+
+test "a limited range only conflicts as far as it read" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        clean(mut db, "edge/")?
+        db.run<()> { mut _db, mut t => { for i in 1..=4 { t.set(k("edge/$i"), b"") }; .Ok(()) } }?
+        let (first, last) = (begin(), begin())
+        assert first.range(mut db, Range { limit: 2, ..Range.prefix(k("edge/")) })?.len() == 2
+        assert last.range(mut db, Range { limit: 2, reverse: true, ..Range.prefix(k("edge/")) })?[1].key == k("edge/3")
+        db.run<()> { mut _db, mut t => { t.set(k("edge/2x"), b""); .Ok(()) } }?
+        first.set(k("edge-first"), b"")
+        last.set(k("edge-last"), b"")
+        assert (try first.commit(mut db)).is_ok()
+        assert (try last.commit(mut db)).is_ok()
+        let again = begin()
+        let _ = again.range(mut db, Range { limit: 2, ..Range.prefix(k("edge/")) })?
+        db.run<()> { mut _db, mut t => { t.set(k("edge/1x"), b""); .Ok(()) } }?
+        again.set(k("edge-again"), b"")
+        assert (try again.commit(mut db)) == Result.Err(Error.Code(NOT_COMMITTED))
+    }
+}
+
+test "stamps grow and counters add without conflicts" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        clean(mut db, "stamp/")?
+        let a = begin()
+        a.set_stamped_key(k("stamp/log/"), b"/0", b"one")
+        a.set_stamped_key(k("stamp/log/"), b"/1", b"two")
+        a.set_stamped_value(k("stamp/at"), b"<", b">")
+        a.add(k("stamp/n"), 5)
+        a.min(k("stamp/least"), 700)
+        let b = begin()
+        b.set_stamped_key(k("stamp/log/"), b"/0", b"three")
+        b.add(k("stamp/n"), -7)
+        b.min(k("stamp/least"), 300)
+        let _ = b.version(mut db)?
+        let .Some(first) = a.commit(mut db)? else { assert false; return }
+        let .Some(second) = b.commit(mut db)? else { assert false; return }
+        assert std.bytes.cmp(first.bytes(), second.bytes()) is .Less
+        let log = a.range(mut db, Range.prefix(k("stamp/log/")))?
+        assert [std.text.from_utf8_lossy(p.value) for p in log] == ["one", "two", "three"]
+        let key = k("stamp/log/")
+        key.append_move(first.bytes())
+        key.append_move(std.bytes.of_str("/0"))
+        assert log[0].key == key
+        let got = a.get_all(mut db, [k("stamp/at"), k("stamp/n"), k("stamp/least")])?
+        assert counter(got[1].clone()) == -2 && counter(got[2].clone()) == 300
+        let .Some(at) = got[0].clone() else { assert false; return }
+        assert at.view_of()[1..11] == first.bytes().view_of()
+    }
+}
+
+test "limits are checked before anything is sent" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        let t = begin()
+        let long: Vec<u8> = [1 for _ in 0..MAX_VALUE + 1]
+        t.set(long.view_of()[0..MAX_KEY + 1], b"")
+        assert (try t.commit(mut db)) == Result.Err(Error.Code(2102))
+        t.reset()
+        t.set(k("big"), long)
+        assert (try t.commit(mut db)) == Result.Err(Error.Code(2103))
+        t.reset()
+        assert t.commit(mut db)?.is_none()
+    }
+}
+
+test "moves megabytes in one transaction and one range" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        clean(mut db, "large/")?
+        let value = [(i * 7 + (i >> 8)).to_u8() for i in 0..MAX_VALUE]
+        let t = begin()
+        for i in 10..90 { t.set(k("large/$i"), value) }
+        t.commit(mut db)?
+        let got = t.range(mut db, Range.prefix(k("large/")))?
+        assert got.len() == 80
+        for p in got { assert p.value == value }
+        // Stops soon after enough bytes.
+        let some = t.peek_range(mut db, Range { bytes: 1_500_000, ..Range.prefix(k("large/")) })?
+        assert some.len() >= 15 && some.len() < 60
+        clean(mut db, "large/")?
+    }
+}
+
+test "changed answers when a value changes, and only then" {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        let .Some(other) = test_db()? else { return }
+        defer other.close()
+        clean(mut db, "watch")?
+        assert db.changed(k("watch"), 1000)?
+        let from = std.sys.Clock.now()
+        assert !db.changed(k("watch"), 200)?
+        assert std.sys.Clock.now() - from >= 200 * MS
+        other.run<()> { mut _db, mut t => { t.set(k("watch"), b"1"); .Ok(()) } }?
+        let from = std.sys.Clock.now()
+        assert db.changed(k("watch"), 5000)?
+        assert std.sys.Clock.now() - from < 2000 * MS
+        assert !db.changed(k("watch"), 100)?
+    }
+}
+
+test "random transactions agree with a model" (seed: u64) {
+    provide { std.sys.Host } {
+        let .Some(db) = test_db()? else { return }
+        defer db.close()
+        let top = "random/$seed/"
+        clean(mut db, top)?
+        let x = std.u64.wrapping_mul(seed + 1, 0x9E3779B97F4A7C15)
+        let model: std.OrderedMap<str, str> = std.OrderedMap.new<str, str>()
+        for _ in 0..25 {
+            let t = begin()
+            for _ in 0..next_below(mut x, 30) {
+                let a = 100 + next_below(mut x, 400)
+                if next_below(mut x, 5) == 0 {
+                    let b = a + next_below(mut x, 40)
+                    t.clear_range(k("$top$a"), k("$top$b"))
+                    for i in a..b { let _ = model.remove("$i") }
+                } else {
+                    let v = "${next_below(mut x, 1_000_000)}"
+                    t.set(k("$top$a"), v)
+                    model.insert("$a", move v)
+                }
+            }
+            t.commit(mut db)?
+            let a = 100 + next_below(mut x, 400)
+            let b = a + next_below(mut x, 200)
+            let limit = 1 + next_below(mut x, 60)
+            let reverse = next_below(mut x, 2) == 0
+            let want: Vec<str> = []
+            for i in 0..b - a {
+                let n = if reverse { b - 1 - i } else { a + i }
+                if want.len() < limit && model.get_cloned("$n") is .Some(v) { want.push("$n=$v") }
+            }
+            let got = t.range(mut db, Range { begin: k("$top$a"), end: k("$top$b"), limit, reverse })?
+            assert ["${std.text.from_utf8_lossy(p.key.view_of()[k(top).len()..])}=${std.text.from_utf8_lossy(p.value)}" for p in got] == want
+            let one = t.get(mut db, k("$top$a"))?
+            assert (one is .Some(v) && std.text.from_utf8_lossy(v) == (model.get_cloned("$a") ?? "")) || (one.is_none() && model.get_cloned("$a").is_none())
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_below(mut x: u64, n: u64) -> u64 {
+    x = x * 6364136223846793005 + 1442695040888963407
+    (x >> 33) % n
+}
+
+/// Give the seconds to run in `TEST_FDB_FAULTS`, and restart or freeze the cluster meanwhile.
+test "every increment happens exactly once while the cluster fails" {
+    provide { std.sys.Host } {
+        let seconds = std.num.parse_u64(std.sys.Env.var("TEST_FDB_FAULTS") ?? "0") ?? 0
+        if seconds == 0 { return }
+        let .Some(cluster) = std.sys.Env.var("TEST_FDB_CLUSTER") else { return }
+        let db = open(cluster, Options { timeout_ms: 60_000 })?
+        defer db.close()
+        clean(mut db, "faults/")?
+        let until = std.sys.Clock.now() + seconds * 1000 * MS
+        let n: u64 = 0
+        let again: u64 = 0
+        let slowest: u64 = 0
+        while std.sys.Clock.now() < until {
+            let from = std.sys.Clock.now()
+            let mark = k("faults/done/$n")
+            again += db.run<u64> { mut db, mut t => try increment(mut db, mut t, mark) }?
+            slowest = std.num.max(slowest, (std.sys.Clock.now() - from) / MS)
+            n += 1
+        }
+        let t = begin()
+        let total = counter(t.get(mut db, k("faults/n"))?)
+        std.sys.Stdio.eprintln("$n increments, $again found done after a lost answer, slowest $slowest ms")
+        assert total == n.to_i64()
+    }
+}
+
+/// Reads and writes instead of `add`, so that doing it twice or losing one shows. 1 if it was done.
+priv fn increment(mut db: Database, mut t: Transaction, mark: [u8]) -> u64 needs { Io } fails { Error } {
+    let got = t.get_all(mut db, [mark.to_vec(), k("faults/n")])?
+    if got[0].is_some() { return 1 }
+    let next = std.bytes.Bytes.new()
+    next.push_u64_le((counter(got[1].clone()) + 1).cast_unsigned())
+    t.set(mark, b"")
+    t.set(k("faults/n"), next)
+    0
+}

@@ -1,5 +1,5 @@
-/// What every `EventStore` must do. Runs on memory, and on Postgres when TEST_DATABASE_URL is set.
-/// Every run uses new names, so it can share a database, but use a throwaway one.
+/// What every `EventStore` must do. Runs on memory, and on FoundationDB when TEST_FDB_CLUSTER is set
+/// to what is in its cluster file. Every run uses a new space, but use a throwaway cluster.
 namespace hemo
 
 @derive(Eq, Show, std.Json)
@@ -320,16 +320,18 @@ test "the memory store keeps the contract" {
     provide { std.sys.Host, EventStore.Memory } { check_all(1)? }
 }
 
-test "the Postgres store keeps the contract" {
+/// A store of its own for every test.
+priv fn on_foundation(run: str) -> Option<FoundationConfig> needs { std.sys.Env, std.sys.Clock } {
+    let cluster = std.sys.Env.var("TEST_FDB_CLUSTER") ?? ""
+    if cluster == "" { .None } else { .Some(FoundationConfig { cluster: move cluster, space: "hemo-test/$run/${std.sys.Clock.wall().ns}" }) }
+}
+
+test "the FoundationDB store keeps the contract" {
     provide { std.sys.Host } {
-        let url = std.sys.Env.var("TEST_DATABASE_URL") ?? ""
-        if url == "" { return }
-        let config = pg.Config.from_url(url)?
-        migrate(config)?
-        migrate(config)?
-        provide { EventStore.Postgres(config) } {
-            check_all(std.sys.Clock.wall().ns.to_u64())?
+        let .Some(config) = on_foundation("contract") else { return }
+        provide { Archive.Memory } { provide { EventStore.Foundation(config) } {
+            check_all(1)?
             assert EventStore.prune(1)? == 0
-        }
+        } }
     }
 }
