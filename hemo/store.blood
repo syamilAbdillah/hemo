@@ -33,9 +33,8 @@ pub struct Receipt {
     pub command: str
     /// Empty for a rejection.
     pub recorded: Vec<Recorded>
-    /// Kept as they are when history is rewritten: no personal data in rejections and replies.
+    /// Kept as it is when history is rewritten: no personal data in rejections.
     pub rejected: Option<str>
-    pub reply: Option<str>
 }
 
 /// The version of the first instance after the command, or 0 for a rejection.
@@ -84,7 +83,7 @@ pub enum Change {
     Rewritten
     /// The event was delivered before and is gone; `event` is empty. Only taps get this.
     Removed
-    /// For a view that is folded again.
+    /// The event was delivered before, or skipped, and somebody asked for a `replay`.
     Replayed
 }
 
@@ -100,7 +99,6 @@ pub struct Batch {
     pub lease: u64
     /// Claims since the last `ack`, this one included.
     pub attempts: u64
-    pub state: Option<str>
     pub items: Vec<Delivery>
 }
 
@@ -114,10 +112,6 @@ pub struct ClaimOptions {
     /// Only keys with `limit` waiting deliveries, or one that has waited this long.
     pub wait_ms: u64 = 0
 }
-
-/// The state of one view key. `revision` changes whenever the state may have.
-@derive(Eq, Show, std.Json)
-pub struct Snapshot { pub key: str, pub revision: u64, pub state: str }
 
 /// A scheduled command that is due, leased to one worker.
 @derive(Eq, Show)
@@ -135,9 +129,6 @@ pub struct Due {
 /// The id the command is sent with: another one each time the timer is armed anew.
 pub fn Due.command_id(d: Due) -> str { "${d.id}@${d.due_ms}" }
 
-/// Events to fold again into one key of a view, by stream and number.
-pub struct Refold { pub consumer: str, pub key: str, pub seqs: Vec<u64> }
-
 /// New history for one stream. The version goes up by one, so that nobody who read the old history
 /// can still commit.
 pub struct Replace {
@@ -152,13 +143,6 @@ pub struct Replace {
     pub put: Vec<Entry>
     /// Changed events to send to taps.
     pub notify: Vec<(u64, Change, Route)>
-    /// Views with `one_stream_per_key`. Their keys that this stream ever fed go away, whether or not
-    /// the events are still there, unless `refold` names them.
-    pub own: Vec<str>
-    /// Keys of those views to fold again.
-    pub refold: Vec<Refold>
-    /// Views to empty. They stay closed until they are refilled.
-    pub wipe: Vec<str>
     /// Also remove the receipts kept with the stream.
     pub forget: bool
     /// Change nothing while one of these consumers has yet to handle an event that would change.
@@ -168,7 +152,7 @@ pub struct Replace {
 /// Something that was done, for whoever measures.
 @derive(Eq, Show)
 pub struct Note {
-    /// `command`, `view`, `policy`, `tap`, `timer` or `rewrite`.
+    /// `command`, `policy`, `tap`, `saga` or `timer`.
     pub what: str
     pub name: str
     pub outcome: str
@@ -197,10 +181,10 @@ pub struct Lag {
 @derive(Copy, Eq, Show)
 pub enum Installed {
     Open
-    /// Waiting for `refill` and `open`.
+    /// Waiting for `refill`, if it wants history, and `open`.
     New
-    /// Wiped: waiting for the same, but its events were handled before.
-    Wiped
+    /// Closed for a replay: waiting for the same.
+    Closed
 }
 
 pub service EventStore {
@@ -213,18 +197,13 @@ pub service EventStore {
 
     /// Leases one key with waiting deliveries.
     fn claim(consumer: str, o: ClaimOptions) -> Option<Batch> fails { StoreError };
-    /// Removes `count` items starting at `from`, saves `state` and commits `emit`, all or nothing.
-    /// `Conflict` if the lease was lost. With `keep_ms` above zero the lease is renewed, otherwise it
-    /// ends.
-    fn ack(b: Batch, from: u64, count: u64, state: Option<str>, keep_ms: u64, emit: Option<Commit>) -> () fails { StoreError };
+    /// Removes `count` items starting at `from`. `Conflict` if the lease was lost. With `keep_ms` above
+    /// zero the lease is renewed, otherwise it ends.
+    fn ack(b: Batch, from: u64, count: u64, keep_ms: u64) -> () fails { StoreError };
     /// Ends the lease without removing anything. The key can be claimed again after `delay_ms`.
     fn nack(b: Batch, why: str, delay_ms: u64) -> () fails { StoreError };
     /// Lets a parked key be claimed again. False if there is no such key.
     fn revive(consumer: str, key: str) -> bool fails { StoreError };
-    /// The state a consumer saved for one key.
-    fn read(consumer: str, key: str) -> Option<Snapshot> fails { StoreError };
-    /// Keys in order, with their states.
-    fn list(consumer: str, o: ListOptions) -> Vec<Snapshot> fails { StoreError };
     /// Whether an installed consumer has handled a stream up to `version`, to read your own writes.
     fn seen(consumer: str, stream: str, version: u64) -> bool fails { StoreError };
 
@@ -250,9 +229,9 @@ pub service EventStore {
     /// after these. `Conflict` if the consumer is open.
     fn refill(kind: str, consumer: str, stream: str, upto: u64, keys: Vec<(u64, str)>, change: Change) -> () fails { StoreError };
     fn open(kind: str, consumer: str) -> () fails { StoreError };
-    /// Empties a view and closes it, until it is refilled and opened.
-    fn wipe(consumer: str) -> () fails { StoreError };
-    /// Forgets a consumer: its state and everything it had not handled.
+    /// Drops what waits for a consumer and closes it, until it is refilled and opened.
+    fn close(consumer: str) -> () fails { StoreError };
+    /// Forgets a consumer, and everything it had not handled.
     fn uninstall(consumer: str) -> () fails { StoreError };
 
     /// Changes history, all or nothing. `Conflict` if `expected` is stale; false if it must wait for

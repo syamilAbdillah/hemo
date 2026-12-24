@@ -12,24 +12,60 @@ impl hemo_web.Access for Rules {
         if who.id == "" || kind != "account" || id != who.id { return false }
         match move (try std.json.decode<account.Command>(command)) { .Ok(.Withdraw { .. }) | .Ok(.Transfer { .. }) => true, _ => false }
     }
-    fn may_read(_a: Self, who: hemo_web.Who, view: str, key: Option<str>) -> bool { is_teller(who) || (who.id != "" && view == "summaries" && key == .Some(who.id.clone())) }
-    fn may_ask(_a: Self, who: hemo_web.Who, _query: str, _input: str) -> bool { is_teller(who) }
     fn may_read_events(_a: Self, who: hemo_web.Who, kind: str, id: str) -> bool { is_teller(who) || (who.id != "" && kind == "account" && id == who.id) }
     fn may_see_metrics(_a: Self, who: hemo_web.Who) -> bool { is_teller(who) }
 }
 
-priv layer Site(secret: str): http.Exchange needs { hemo.EventStore, hemo.Metrics, std.sys.Clock } {
+const SUMMARY: u32 = hemo_web.OWN_ROUTES
+
+priv fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    hemo_web.routes(mut b)?
+    b.add(.Get, "/summaries", SUMMARY)?
+}
+
+/// `GET /summaries?id=`: what the projection says. With `&at_least=STREAM:VERSION`, from the answer to a
+/// command, 409 `not_yet` until that command is in it.
+priv fn summary(rules: Rules, req: http.Request) -> http.Response needs { hemo.EventStore, account.SummaryTable, std.sys.Clock } {
+    let who = match move hemo_web.caller(rules, req) { .Ok(w) => w, .Err(r) => return move r }
+    let query = hemo_web.pairs(req) ?? return hemo_web.problem(400, "bad_request", "the query string does not decode")
+    let id = hemo_web.value(query, "id") ?? return hemo_web.problem(400, "bad_request", "say which one")
+    if id.contains("\u{0}") { return hemo_web.problem(400, "bad_request") }
+    if !is_teller(who) && (who.id == "" || id != who.id) { return hemo_web.refused(who) }
+    if hemo_web.value(query, "at_least") is .Some(mark) {
+        match hemo_web.caught_up(account.SUMMARIES, mark) {
+            .Some(.Ok(true)) => (),
+            .Some(.Ok(false)) => return hemo_web.problem(409, "not_yet").with_header("Retry-After", "1"),
+            .Some(.Err(e)) => return hemo_web.failed(e),
+            .None => return hemo_web.problem(400, "bad_request", "at_least is not STREAM:VERSION"),
+        }
+    }
+    match (try account.SummaryTable.get(id)) {
+        .Ok(.Some(s)) => http.Response.json<account.Summary>(200, s),
+        .Ok(.None) => hemo_web.problem(404, "not_found"),
+        .Err(_) => hemo_web.problem(503, "busy"),
+    }
+}
+
+priv fn is_summary(req: http.Request) -> bool { http.unmatched_response(req) is .None && req.route_id() == SUMMARY }
+
+priv layer Site(secret: str): http.Exchange needs { hemo.EventStore, hemo.Metrics, account.SummaryTable, std.sys.Clock } {
     let open: Shared<Mutex<hemo_web.Watches>> = hemo_web.watches()
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { hemo_web.routes(mut b)? }
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { hemo_web.handle(shop.Bank {}, Rules { secret: secret.clone() }, open, meta, req) }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { all_routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rules = Rules { secret: secret.clone() }
+        if is_summary(req) { return .Reply(summary(rules, req)) }
+        hemo_web.handle(shop.Bank {}, rules, open, meta, req)
+    }
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { hemo_web.pull(open, meta, mut out) }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { hemo_web.close(open, meta) }
 }
 
 /// The same without a server, for `http.Call.Loopback`. It cannot watch.
-priv layer SiteApp(secret: str): http.App needs { hemo.EventStore, hemo.Metrics, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { hemo_web.routes(mut b)? }
+priv layer SiteApp(secret: str): http.App needs { hemo.EventStore, hemo.Metrics, account.SummaryTable, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { all_routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        match move hemo_web.respond(shop.Bank {}, Rules { secret: secret.clone() }, req) { .Now(r) => move r, .Follow(_) => http.Response.text(501, "watching needs a server") }
+        let rules = Rules { secret: secret.clone() }
+        if is_summary(req) { return summary(rules, req) }
+        match move hemo_web.respond(shop.Bank {}, rules, req) { .Now(r) => move r, .Follow(_) => http.Response.text(501, "watching needs a server") }
     }
 }

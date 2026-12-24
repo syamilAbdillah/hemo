@@ -80,11 +80,6 @@ impl hemo.Aggregate<State, Command, Event, Rejection> for Account {
     }
 }
 
-/// `hemo.call` answers with the balance after the command.
-impl hemo.Replies<State, Command, u64> for Account {
-    fn reply(_a: Self, s: State, _c: Command, _ctx: hemo.Ctx) -> u64 { s.balance }
-}
-
 priv fn no_credit(s: State, n: u64) -> Option<Rejection> {
     if n == 0 || n > std.u64.MAX - s.balance { .Some(.InvalidAmount) } else { .None }
 }
@@ -97,9 +92,7 @@ priv fn no_debit(s: State, n: u64) -> Option<Rejection> {
 impl hemo.Subscribers<Command, Event> for Account {
     fn wire(_a: Self, mut w: hemo.Wire<Command, Event>) {
         w.tap(AUDIT)
-        w.view(Summaries {})
-        w.view(Totals {})
-        w.emitting_view(Inflow {})
+        w.tap(SUMMARIES, .Beginning)
         w.policy(Transfers {}, ACCOUNT)
         w.policy(Unfunded {}, ACCOUNT)
     }
@@ -107,19 +100,11 @@ impl hemo.Subscribers<Command, Event> for Account {
 
 /// Moves money between two open accounts in one commit. Unlike a `Transfer` it is never in between, but
 /// both accounts must be free at the same moment, so prefer `Transfer` for busy ones.
-@derive(Eq, Show, std.Json)
-pub struct Move { pub from: str, pub to: str, pub amount: u64 }
-
-@derive(Copy)
-pub struct Moves {}
-
-impl hemo.Decision<Move, State, Event, Rejection> for Moves {
-    fn keys(_d: Self, c: Move) -> Vec<str> { [c.from.clone(), c.to.clone()] }
-    fn decide(_d: Self, states: Vec<State>, c: Move, _now_ms: u64) -> Result<Vec<Vec<Event>>, Rejection> {
-        if !(states[0].status is .Open) || !(states[1].status is .Open) { return .Err(.NotOpen) }
-        if no_debit(states[0], c.amount) is .Some(why) { return .Err(why) }
-        if no_credit(states[1], c.amount) is .Some(why) { return .Err(why) }
-        .Ok([[Event.Withdrew { amount: c.amount }], [Event.Deposited { amount: c.amount }]])
+pub fn move_money(command_id: str, from: str, to: str, amount: u64) -> Result<hemo.Receipt, hemo.SendError<Rejection>> needs { hemo.EventStore } {
+    // An id for `transact` counts for every move there is, so make it this account's own.
+    hemo.transact<Rejection>("move", "$from/$command_id", std.json.encode<Vec<str>>([from.clone(), to.clone(), "$amount"]), hemo.SendOptions {}) { mut tx =>
+        tx.send(ACCOUNT, Command.Withdraw { id: from.clone(), amount })?
+        tx.send(ACCOUNT, Command.Deposit { id: to.clone(), amount })
     }
 }
 
@@ -164,107 +149,9 @@ impl hemo.Policy<Event, Command, Rejection, Command> for Unfunded {
     }
 }
 
-/// Read model: money in, money out and the number of movements.
-@derive(Eq, Show, std.Json)
-pub struct Summary { pub total_in: u64, pub total_out: u64, pub movements: u64 }
-
-@derive(Copy)
-pub struct Summaries {}
-
-impl hemo.View<Summary, Event> for Summaries {
-    fn name(_v: Self) -> str { "summaries" }
-    fn keys(_v: Self, _e: Event, m: hemo.Meta) -> Vec<str> { [m.id()] }
-    fn one_stream_per_key(_v: Self) -> bool { true }
-    fn initial(_v: Self) -> Summary { Summary { total_in: 0, total_out: 0, movements: 0 } }
-    fn evolve(_v: Self, s: Summary, e: Event, _m: hemo.Meta) -> Summary { summarize(s, e) }
-}
-
-/// Says when an account passes a round thousand coming in, as events that others can use in turn.
-@derive(Eq, Show, std.Json)
-pub enum Milestone { Passed { id: str, thousands: u64 } }
-
-@derive(Copy)
-pub struct Inflow {}
-
-impl hemo.View<u64, Event> for Inflow {
-    fn name(_v: Self) -> str { "milestones" }
-    fn keys(_v: Self, _e: Event, m: hemo.Meta) -> Vec<str> { [m.id()] }
-    fn one_stream_per_key(_v: Self) -> bool { true }
-    fn initial(_v: Self) -> u64 { 0 }
-    fn evolve(_v: Self, s: u64, e: Event, _m: hemo.Meta) -> u64 { s + match e { .Deposited(n) => n, .Received { amount, .. } => amount, _ => 0 } }
-}
-
-impl hemo.Emitter<u64, Event, Milestone> for Inflow {
-    fn emit(_v: Self, before: u64, after: u64, _e: Event, m: hemo.Meta) -> Vec<Milestone> {
-        if after / 1000 > before / 1000 { [Milestone.Passed { id: m.id(), thousands: after / 1000 }] } else { [] }
-    }
-}
-
-impl hemo.Subscribers<hemo.NoCommand, Milestone> for Inflow {
-    fn wire(_v: Self, mut w: hemo.Wire<hemo.NoCommand, Milestone>) { w.view(Milestones {}) }
-}
-
-/// How many thousands each account has passed. Fed by `milestones`, not by accounts.
-@derive(Copy)
-pub struct Milestones {}
-
-impl hemo.View<u64, Milestone> for Milestones {
-    fn name(_v: Self) -> str { "passed" }
-    fn keys(_v: Self, e: Milestone, _m: hemo.Meta) -> Vec<str> { match e { .Passed { id, .. } => [id.clone()] } }
-    fn initial(_v: Self) -> u64 { 0 }
-    fn evolve(_v: Self, _s: u64, e: Milestone, _m: hemo.Meta) -> u64 { match e { .Passed { thousands, .. } => thousands } }
-}
-
-/// The same numbers across every account, under the one key `all`.
-@derive(Copy)
-pub struct Totals {}
-
-impl hemo.View<Summary, Event> for Totals {
-    fn name(_v: Self) -> str { "totals" }
-    fn keys(_v: Self, _e: Event, _m: hemo.Meta) -> Vec<str> { ["all"] }
-    fn initial(_v: Self) -> Summary { Summary { total_in: 0, total_out: 0, movements: 0 } }
-    fn evolve(_v: Self, s: Summary, e: Event, _m: hemo.Meta) -> Summary { summarize(s, e) }
-}
-
-priv fn summarize(s: Summary, e: Event) -> Summary {
-    match e {
-        .Opened(_) | .ClosedUnfunded => s.clone(),
-        .Deposited(n) | .Refunded(n) => credit(s, n),
-        .Received { amount, .. } => credit(s, amount),
-        .Withdrew(n) => debit(s, n),
-        .Sent { amount, .. } => debit(s, amount),
-    }
-}
-
-priv fn credit(s: Summary, n: u64) -> Summary { Summary { total_in: s.total_in + n, movements: s.movements + 1, total_out: s.total_out } }
-priv fn debit(s: Summary, n: u64) -> Summary { Summary { total_out: s.total_out + n, movements: s.movements + 1, total_in: s.total_in } }
-
-/// Consumer of every event for side effects outside the database, keyed by account.
+/// The tap that writes every event to a file, as an example of an outside effect. Unlike `SUMMARIES` it
+/// starts with the first event after it is installed.
 pub const AUDIT: str = "audit"
-
-/// Accounts that moved at least `at_least`, from one page of `summaries`.
-@derive(Eq, Show, std.Json)
-pub struct Busy { pub at_least: u64, pub after: str = "" }
-
-@derive(Eq, Show, std.Json)
-pub struct BusyAccounts { pub ids: Vec<str>, pub net: i64 }
-
-@derive(Copy)
-pub struct BusyQuery {}
-
-impl hemo.Query<Busy, Summary, BusyAccounts> for BusyQuery {
-    fn name(_q: Self) -> str { "busy" }
-    fn plan(_q: Self, input: Busy) -> hemo.ListOptions { hemo.ListOptions { after: input.after.clone(), limit: 1000 } }
-    fn answer(_q: Self, input: Busy, rows: Vec<hemo.Row<Summary>>) -> BusyAccounts {
-        let out = BusyAccounts { ids: [], net: 0 }
-        for r in rows {
-            if r.state.movements < input.at_least { continue }
-            out.ids.push(r.key.clone())
-            out.net += r.state.total_in.to_i64() - r.state.total_out.to_i64()
-        }
-        out
-    }
-}
 
 /// Two events that fold to the same account, in place of a long history.
 @derive(Copy)

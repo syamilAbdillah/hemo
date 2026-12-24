@@ -1,58 +1,7 @@
-/// Reads views, live too, and waits for them to catch up.
+/// Waits for new events, and for consumers to catch up.
 namespace hemo
 
 const POLL_MS: u64 = 50
-
-pub struct Page<S> {
-    pub rows: Vec<Row<S>>
-    /// Pass as `after` for the next page. `None`: this was the last.
-    pub next: Option<str>
-}
-
-priv fn row<S: std.Json>(x: Snapshot) -> Row<S> fails { StoreError } {
-    Row { key: x.key.clone(), revision: x.revision, state: std.json.decode<S>(x.state) ?? fail StoreError.Corrupt("the state of ${x.key}") }
-}
-
-/// One key of a view, or `None` if no event has reached it.
-pub fn read<V: View<S, E>, S: std.Json, E>(v: V, key: str) -> Option<Row<S>> needs { EventStore } fails { StoreError } {
-    match EventStore.read(View.name(v), key)? { .None => .None, .Some(x) => .Some(row<S>(x)?) }
-}
-
-/// Keys in order, a page at a time.
-pub fn list<V: View<S, E>, S: std.Json, E>(v: V, o: ListOptions = ListOptions {}) -> Page<S> needs { EventStore } fails { StoreError } {
-    let rows: Vec<Row<S>> = []
-    for x in EventStore.list(View.name(v), o)? { rows.push(row<S>(x)?) }
-    let next = if rows.len() > 0 && rows.len() == o.limit { Option<str>.Some(rows[rows.len() - 1].key.clone()) } else { Option<str>.None }
-    Page { rows: move rows, next: move next }
-}
-
-pub fn ask_query<Q: Query<I, S, O>, V: View<S, E>, E, I, S: std.Json, O>(q: Q, v: V, input: I) -> O needs { EventStore } fails { StoreError } {
-    let Page { rows, .. } = list(v, Query.plan(q, input))?
-    Query.answer(q, input, rows)
-}
-
-/// The next state of a key whose revision is not `revision` (0: any state at all), or `None` after
-/// `max_ms`. A state can be skipped if another follows quickly; the last one never is.
-pub fn next_state<V: View<S, E>, S: std.Json, E>(v: V, key: str, revision: u64, max_ms: u64) -> Option<Row<S>> needs { EventStore, std.sys.Clock } fails { StoreError } {
-    let slept: u64 = 0
-    while true {
-        if EventStore.read(View.name(v), key)? is .Some(x) && x.revision != revision { return .Some(row<S>(x)?) }
-        if slept >= max_ms { break }
-        std.sys.Clock.sleep(std.time.millis(POLL_MS.to_i64()))
-        slept += POLL_MS
-    }
-    .None
-}
-
-/// Calls `seen` with the state now and after every change, until it returns false.
-pub fn watch<V: View<S, E>, S: std.Json, E>(v: V, key: str, seen: Row<S> -> bool) needs { EventStore, std.sys.Clock } fails { StoreError } {
-    let revision: u64 = 0
-    while true {
-        let .Some(x) = next_state(v, key, revision, 60_000)? else { continue }
-        revision = x.revision
-        if !seen(x) { return }
-    }
-}
 
 /// Like `events`, but waits up to `max_ms` for the first one.
 pub fn next_events<A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(h: Of<A, S, C, E, R>, id: str, after: u64, limit: u64, max_ms: u64) -> Vec<Past<E>> needs { EventStore, std.sys.Clock } fails { StoreError } {
@@ -66,9 +15,9 @@ pub fn next_events<A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(h: Of<A, S, C
     []
 }
 
-/// Waits until each of these consumers has handled everything the command recorded. False after
-/// `max_ms`: the command stands, but a read may not show it yet. Follows a consumer's own source only,
-/// not what policies do next.
+/// Waits until each of these consumers has handled everything the command recorded, to read your own
+/// write from a projection. False after `max_ms`: the command stands, but a projection may not show it
+/// yet. Follows a consumer's own source only, not what policies do next.
 pub fn wait_for(r: Receipt, consumers: Vec<str>, max_ms: u64 = 10_000) -> bool needs { EventStore, std.sys.Clock } fails { StoreError } {
     let slept: u64 = 0
     while true {
@@ -84,14 +33,4 @@ pub fn wait_for(r: Receipt, consumers: Vec<str>, max_ms: u64 = 10_000) -> bool n
 pub fn caught_up(r: Receipt, consumers: Vec<str>) -> bool needs { EventStore } fails { StoreError } {
     for c in consumers { for x in r.recorded { if x.count > 0 && !EventStore.seen(c, x.stream, x.version)? { return false } } }
     true
-}
-
-/// The view did not catch up in time.
-@derive(Copy, Eq, Show)
-pub struct NotYet {}
-
-/// `read`, once the view shows the command.
-pub fn read_after<V: View<S, E>, S: std.Json, E>(v: V, key: str, r: Receipt, max_ms: u64 = 10_000) -> Option<Row<S>> needs { EventStore, std.sys.Clock } fails { StoreError, NotYet } {
-    if !wait_for(r, [View.name(v)], max_ms)? { fail NotYet {} }
-    read(v, key)?
 }

@@ -7,7 +7,7 @@ priv struct Count { n: u64 }
 
 /// `Counter` as first released, and with `version` 2 after its state changed meaning.
 @derive(Copy)
-priv struct Counter { run: u64, version: u64 = 1, late: bool = false, own: bool = false }
+priv struct Counter { run: u64, version: u64 = 1, late: bool = false }
 
 @derive(Eq, Show, std.Json, Keyed)
 priv enum Add { Add { id: str, by: u64 } }
@@ -28,31 +28,9 @@ impl Aggregate<Count, Add, u64, TooMuch> for Counter {
 impl Subscribers<Add, u64> for Counter {
     fn wire(a: Self, mut w: Wire<Add, u64>) {
         w.tap("first-${a.run}")
-        if a.late { w.view(Late { run: a.run }) }
-        if a.own { w.view(PerStream { run: a.run }) }
+        // A projection that was added later. It skips event 0.
+        if a.late { w.tap_if("late-${a.run}", .Beginning) { e, _m => e > 0 } }
     }
-}
-
-/// Skips event 0 and merges everything else under one key.
-@derive(Copy)
-priv struct Late { run: u64 }
-
-impl View<Vec<u64>, u64> for Late {
-    fn name(v: Self) -> str { "late-${v.run}" }
-    fn initial(_v: Self) -> Vec<u64> { [] }
-    fn keys(_v: Self, e: u64, _m: Meta) -> Vec<str> { if e > 0 { ["all"] } else { [] } }
-    fn evolve(_v: Self, s: Vec<u64>, e: u64, _m: Meta) -> Vec<u64> { let out = s.clone(); out.push(e); out }
-}
-
-@derive(Copy)
-priv struct PerStream { run: u64 }
-
-impl View<Vec<u64>, u64> for PerStream {
-    fn name(v: Self) -> str { "own-${v.run}" }
-    fn initial(_v: Self) -> Vec<u64> { [] }
-    fn keys(_v: Self, e: u64, m: Meta) -> Vec<str> { ["${m.id()}-${e % 2}"] }
-    fn one_stream_per_key(_v: Self) -> bool { true }
-    fn evolve(_v: Self, s: Vec<u64>, e: u64, _m: Meta) -> Vec<u64> { let out = s.clone(); out.push(e); out }
 }
 
 @derive(Copy)
@@ -98,11 +76,9 @@ priv fn check_leases(a: Counter) needs { EventStore, std.sys.Clock, std.test.Ass
     nap(80)
     let .Some(b) = EventStore.claim(first, claiming(1, 10_000))? else { assert false; return }
     assert b.items == [dead.items[0].clone()] && b.attempts == 2
-    assert (try EventStore.ack(dead, 0, 2, .None, 0, .None)) is .Err(.Conflict)
+    assert (try EventStore.ack(dead, 0, 2, 0)) is .Err(.Conflict)
     assert (try EventStore.nack(dead, "late", 0)) is .Err(.Conflict)
-    EventStore.ack(b, 0, 1, .Some("{\"n\":7}"), 0, .None)?
-    let .Some(saved) = EventStore.read(first, stream)? else { assert false; return }
-    assert saved.state == "{\"n\":7}" && saved.revision > 0
+    EventStore.ack(b, 0, 1, 0)?
     assert EventStore.seen(first, stream, 1)? && !EventStore.seen(first, stream, 2)?
 
     for i in 0..10 {
@@ -114,8 +90,8 @@ priv fn check_leases(a: Counter) needs { EventStore, std.sys.Clock, std.test.Ass
     assert parked(first)? == 1
     assert EventStore.revive(first, stream)? && !EventStore.revive(first, "nope")?
     let .Some(last) = EventStore.claim(first, claiming(1, 10_000))? else { assert false; return }
-    EventStore.ack(last, 0, 1, .Some("{\"n\":8}"), 0, .None)?
-    assert EventStore.read(first, stream)? is .Some(x) && x.revision > saved.revision
+    EventStore.ack(last, 0, 1, 0)?
+    assert EventStore.seen(first, stream, 2)? && EventStore.claim(first, claiming(1, 10_000))? is .None
 }
 
 priv fn check_batches(a: Counter) needs { EventStore, std.sys.Clock, std.test.Asserts } fails { StoreError } {
@@ -128,7 +104,7 @@ priv fn check_batches(a: Counter) needs { EventStore, std.sys.Clock, std.test.As
     let _ = add(a, "3", "x", 1)
     let .Some(full) = EventStore.claim(first, patient)? else { assert false; return }
     assert full.items.len() == 3
-    EventStore.ack(full, 0, 3, .None, 0, .None)?
+    EventStore.ack(full, 0, 3, 0)?
     let _ = add(a, "4", "x", 1)
     assert EventStore.claim(first, patient)? is .None
     nap(250)
@@ -155,12 +131,12 @@ priv fn check_install(a: Counter) needs { EventStore, std.sys.Clock, std.test.As
     assert add(newer, "after", "x", 7) is .Ok(_)
 
     let .Some(b) = EventStore.claim(late, claiming(100, 10_000))? else { assert false; return }
-    let x: Vec<str> = []
-    let y: Vec<str> = []
-    for d in b.items { if d.meta.id() == "x" { x.push("${d.meta.seq}=${d.event}") } else { y.push(d.event.clone()) } }
-    assert b.key == "all" && std.text.join(x, " ") == "2=1 3=2 4=3 5=4 6=5 7=7" && std.text.join(y, " ") == "100"
+    let .Some(other) = EventStore.claim(late, claiming(100, 10_000))? else { assert false; return }
+    let both = [listed(b), listed(other)]
+    both.sort()
+    assert both == ["$kind/x: 2=1 3=2 4=3 5=4 6=5 7=7", "$kind/y: 1=100"]
     // Nobody can refill it under a working consumer.
-    assert (try EventStore.refill(kind, late, "$kind/x", 1, [(1, "all")], .New)) is .Err(.Conflict)
+    assert (try EventStore.refill(kind, late, "$kind/x", 1, [(1, "$kind/x")], .New)) is .Err(.Conflict)
 
     EventStore.uninstall(late)?
     assert EventStore.register(kind, late)? == .New
@@ -170,12 +146,37 @@ priv fn check_install(a: Counter) needs { EventStore, std.sys.Clock, std.test.As
     assert add(newer, "again", "x", 8) is .Ok(_)
     let .Some(fresh) = EventStore.claim(late, claiming(100, 10_000))? else { assert false; return }
     assert fresh.items.len() == 1 && fresh.lease != b.lease
-    assert (try EventStore.ack(b, 0, 1, .Some("{}"), 0, .None)) is .Err(.Conflict)
+    assert (try EventStore.ack(b, 0, 1, 0)) is .Err(.Conflict)
 
-    // From the start again, whatever was there.
-    rebuild(Only { it: newer }, late)?
-    drain(Only { it: newer })?
-    assert EventStore.read(late, "all")? is .Some(s) && s.state.contains("100") && s.state.contains("8")
+    // From the start again, whatever was there, and whoever was busy with it.
+    replay(Only { it: newer }, late)?
+    assert (try EventStore.ack(fresh, 0, 1, 0)) is .Err(.Conflict)
+    let told = heard(late)?
+    told.sort()
+    assert std.text.join(told, " ") == "1=100/Replayed 2=1/Replayed 3=2/Replayed 4=3/Replayed 5=4/Replayed 6=5/Replayed 7=7/Replayed 8=8/Replayed"
+    // An installer that dies in the middle of a replay, also of a tap that began with new events only.
+    EventStore.close("first-${a.run}")?
+    assert EventStore.register(kind, "first-${a.run}")? == .Closed
+    assert install(Only { it: newer })? == ["first-${a.run}"]
+    assert heard("first-${a.run}")?.len() == 9
+    assert (try replay(Only { it: newer }, "nope")) is .Err(.Invalid(_))
+}
+
+priv fn listed(b: Batch) -> str {
+    let out: Vec<str> = []
+    for d in b.items { out.push("${d.meta.seq}=${d.event}") }
+    "${b.key}: ${std.text.join(out, " ")}"
+}
+
+/// Everything that waits for a tap, handled.
+priv fn heard(tap: str) -> Vec<str> needs { EventStore } fails { StoreError } {
+    let out: Vec<str> = []
+    while consume(tap, WorkOptions {}, { _k, d => {
+        let change = match d.change { .New => "New", .Rewritten => "Rewritten", .Removed => "Removed", .Replayed => "Replayed" }
+        out.push("${d.meta.seq}=${d.event}/$change")
+        .Ok(())
+    } })? {}
+    out
 }
 
 priv fn check_state_version(a: Counter) needs { EventStore, std.test.Asserts } fails { StoreError } {
@@ -241,46 +242,34 @@ priv struct Lossy {}
 
 impl Compaction<Count, u64> for Lossy { fn roll_up(_c: Self, _s: Count, _last: Meta) -> Vec<u64> { [1] } }
 
-priv fn view_state_of(name: str, key: str) -> str needs { EventStore } fails { StoreError } { match EventStore.read(name, key)? { .Some(s) => s.state.clone(), .None => "" } }
-
 priv fn check_rewrite(a: Counter) needs { EventStore, std.sys.Clock, std.test.Asserts } fails { StoreError } {
     let m = Only { it: a }
     let first = "first-${a.run}"
-    let own = "own-${a.run}"
     let late = "late-${a.run}"
     let _ = install(m)?
     for i in 1..6 { assert add(a, "$i", "x", i) is .Ok(_) }
     assert add(a, "1", "y", 8) is .Ok(_)
-    drain(m)?
-    while consume(first, WorkOptions {}, { _k, _d => .Ok(()) })? {}
-    assert view_state_of(own, "x-1")? == "[1,3,5]" && view_state_of(own, "x-0")? == "[2,4]"
-    // One event that no view has seen yet, and a worker that is busy with it.
+    assert heard(first)?.len() == 6 && heard(late)?.len() == 6
+    // One event that no tap has seen yet.
     assert add(a, "6", "x", 6) is .Ok(_)
-    let .Some(busy) = EventStore.claim(own, claiming(10, 10_000))? else { assert false; return }
     let before = EventStore.load(["${Aggregate.kind(a)}/x"], "")?.instances[0].version
 
     assert rewrite(m, Aggregate.kind(a), .All, Fix {})? == 4
     assert rewrite(m, Aggregate.kind(a), .All, Fix {})? == 0
     let after = state(of(a), "x")?
     assert after.version == before + 1 && after.state.n == 2 + 2 + 6 + 10 + 6
-    assert (try EventStore.ack(busy, 0, 1, .Some("[]"), 0, .None)) is .Err(.Conflict)
     let seqs: Vec<str> = []
     for e in events(of(a), "x")? { seqs.push("${e.meta.seq}=${e.event}") }
     assert std.text.join(seqs, " ") == "1=2 2=2 3=6 5=10 6=6"
-    drain(m)?
-    // Every number is even now, so the odd key is gone.
-    assert view_state_of(own, "x-1")? == "" && view_state_of(own, "x-0")? == "[2,2,6,10,6]" && view_state_of(own, "y-0")? == "[8]"
-    let all = view_state_of(late, "all")?
-    assert all.contains("10") && all.contains("8") && !all.contains("3") && !all.contains("4") && !all.contains("5")
-    let told: Vec<str> = []
-    while consume(first, WorkOptions {}, { _k, d => { told.push("${d.meta.seq}=${d.event} ${std.text.show(d.change)}"); .Ok(()) } })? {}
-    assert std.text.join(told, ",") == "6=6 Change.New,1=2 Change.Rewritten,3=6 Change.Rewritten,4= Change.Removed,5=10 Change.Rewritten"
+    let (upto, all) = whole_history(of(a), "x")?
+    assert upto == after.version && all.len() == 5 && all[4].event == 6
+    let told = "6=6/New 1=2/Rewritten 3=6/Rewritten 4=/Removed 5=10/Rewritten"
+    assert std.text.join(heard(first)?, " ") == told && std.text.join(heard(late)?, " ") == told
 
     // The next command gets a number nobody has used.
     assert add(a, "7", "x", 1) is .Ok(r) && r.version() == before + 2
     assert !compact(of(a), Sum {}, "x", 3, { _old => .Ok(()) })?
-    drain(m)?
-    while consume(first, WorkOptions {}, { _k, _d => .Ok(()) })? {}
+    assert heard(first)?.len() == 1 && heard(late)?.len() == 1
     assert (try compact(of(a), Lossy {}, "x", 3, { _old => .Ok(()) })) is .Err(.Invalid(_))
     assert (try compact(of(a), Sum {}, "x", 3, { _old => .Err("disk full") })) is .Err(.Backend(_))
     let kept: u64 = 0
@@ -289,42 +278,22 @@ priv fn check_rewrite(a: Counter) needs { EventStore, std.sys.Clock, std.test.As
     let rolled = events(of(a), "x")?
     assert rolled.len() == 1 && rolled[0].event == 27 && rolled[0].meta.seq == before + 2
     assert add(a, "8", "x", 1) is .Ok(_) && state(of(a), "x")?.state.n == 28
-    drain(m)?
-    assert view_state_of(own, "x-1")? == "[1,1]"
+    // Nobody was told of the summary.
+    assert heard(first)?.len() == 1 && heard(late)?.len() == 1
 
     assert erase(m, Aggregate.kind(a), "x")? == 2
     assert erase(m, Aggregate.kind(a), "x")? == 0
-    drain(m)?
-    assert view_state_of(own, "x-0")? == "" && view_state_of(late, "all")? == "[8]" && state(of(a), "x")?.state.n == 0
+    assert std.text.join(heard(late)?, " ") == "${before + 2}=/Removed ${before + 4}=/Removed"
+    assert state(of(a), "x")?.state.n == 0
     // Its receipts are gone too, so this counts again.
     assert add(a, "8", "x", 3) is .Ok(_) && state(of(a), "x")?.state.n == 3
-    drain(m)?
-    assert view_state_of(own, "x-1")? == "[3]"
-}
+    assert std.text.join(heard(late)?, " ") == "${before + 6}=3/New"
 
-priv fn check_list(a: Counter) needs { EventStore, std.test.Asserts } fails { StoreError } {
-    let first = "first-${a.run}"
-    let _ = install(Only { it: a })?
-    let states = ["{\"s\":\"Open\",\"in\":{\"a\":1,\"b\":2}}", "{\"s\":\"Done\",\"in\":{\"a\":1}}", "{\"s\":\"Open\",\"in\":{\"a\":2}}"]
-    for i in 0..3 {
-        let _ = add(a, "$i", "k$i", 1)
-        let .Some(b) = EventStore.claim(first, claiming(1, 1000))? else { assert false; return }
-        EventStore.ack(b, 0, 1, .Some(states[i].clone()), 0, .None)?
-    }
-    let _ = add(a, "9", "k9", 1)
-    let base = "${Aggregate.kind(a)}/k"
-    assert keys_of(first, ListOptions {})? == "${base}0 ${base}1 ${base}2"
-    assert keys_of(first, ListOptions { limit: 2 })? == "${base}0 ${base}1"
-    assert keys_of(first, ListOptions { after: "${base}1" })? == "${base}2"
-    assert keys_of(first, ListOptions { prefix: "${base}1" })? == "${base}1"
-    assert keys_of(first, ListOptions { matching: .Some("{\"s\":\"Open\"}") })? == "${base}0 ${base}2"
-    assert keys_of(first, ListOptions { matching: .Some("{\"in\":{\"a\":1}}") })? == "${base}0 ${base}1"
-}
-
-priv fn keys_of(consumer: str, o: ListOptions) -> str needs { EventStore } fails { StoreError } {
-    let out: Vec<str> = []
-    for s in EventStore.list(consumer, o)? { out.push(s.key.clone()) }
-    std.text.join(out, " ")
+    // A tap that never had an event of this stream still hears that it changed.
+    EventStore.uninstall(first)?
+    let _ = install(m)?
+    assert rewrite(m, Aggregate.kind(a), .All, Fix {})? == 1
+    assert std.text.join(heard(first)?, " ") == "${before + 6}=6/Rewritten"
 }
 
 priv fn check_keys(run: u64) needs { EventStore, std.test.Asserts } fails { StoreError } {
@@ -343,8 +312,7 @@ priv fn check_all(run: u64) needs { EventStore, std.sys.Clock, std.test.Asserts 
     check_state_version(Counter { run: run + 2 })?
     check_timers(Counter { run: run + 3 })?
     check_batches(Counter { run: run + 4 })?
-    check_rewrite(Counter { run: run + 5, late: true, own: true })?
-    check_list(Counter { run: run + 6 })?
+    check_rewrite(Counter { run: run + 5, late: true })?
     check_keys(run)?
 }
 

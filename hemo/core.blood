@@ -62,21 +62,6 @@ pub trait Aggregate<S, C, E, R> {
 @derive(Copy)
 pub struct Of<A, S, C, E, R> { pub it: A }
 
-/// Answers a command with a value, kept with its receipt.
-pub trait Replies<S, C, O> {
-    /// `s` is the state after the command.
-    fn reply(a: Self, s: S, c: C, ctx: Ctx) -> O;
-}
-
-/// One command decided against several instances of one aggregate and committed as a whole. For
-/// instances of different aggregates, see `transact`.
-pub trait Decision<D, S, E, R> {
-    /// The instances to read, without repeats.
-    fn keys(d: Self, c: D) -> Vec<str>;
-    /// `states` is in the order of `keys`, and so are the events to record for each.
-    fn decide(d: Self, states: Vec<S>, c: D, now_ms: u64) -> Result<Vec<Vec<E>>, R>;
-}
-
 /// Who must see an aggregate's events. Consulted inside `send`, before the commit.
 pub trait Subscribers<C, E> {
     fn wire(a: Self, mut w: Wire<C, E>);
@@ -102,6 +87,15 @@ pub struct Retry {
     pub claims: u64 = 10
 }
 
+/// Where a new tap starts.
+@derive(Copy, Eq, Show)
+pub enum Since {
+    /// With the first event recorded after `install`. For effects, such as sending mail.
+    Now
+    /// With the first event ever. For projections.
+    Beginning
+}
+
 /// Reacts to one source's events `E` with commands `C` for another (or the same) aggregate, which
 /// may reject them with `R`. `B` is a command of the aggregate the event came from.
 ///
@@ -121,53 +115,7 @@ pub trait Policy<E, C, R, B> {
     fn rejected(_p: Self, _e: E, _m: Meta, _c: C, _why: R) -> Vec<B> { [] }
 }
 
-/// A keyed read model. Events from one stream arrive in order; streams sharing a key interleave in
-/// any order, so with such keys the result must not depend on it.
-pub trait View<S, E> {
-    /// To change what a view computes, give it a new name, such as `totals@2`, and install that.
-    fn name(v: Self) -> str;
-    fn initial(v: Self) -> S;
-    /// The keys that must see this event.
-    fn keys(v: Self, e: E, m: Meta) -> Vec<str>;
-    fn evolve(v: Self, s: S, e: E, m: Meta) -> S;
-    /// True if no key ever gets events from two streams. A `rewrite` can then fold just the keys it
-    /// touched again, instead of the whole view.
-    fn one_stream_per_key(_v: Self) -> bool { false }
-}
-
-/// A view that also records events `O` of its own, for other views and policies to use. They go to
-/// the stream `VIEW/KEY`, in the same transaction as the view's state. The view must implement
-/// `Subscribers<NoCommand, O>` and be listed in the model as a `feed`.
-pub trait Emitter<S, E, O> {
-    fn emit(v: Self, before: S, after: S, e: E, m: Meta) -> Vec<O>;
-}
-
-/// The command type of a source that takes none.
-@derive(Copy, Eq, Show, std.Json)
-pub enum NoCommand { None }
-
-/// A question answered from one page of a view, by its name.
-pub trait Query<I, S, O> {
-    fn name(q: Self) -> str;
-    fn plan(q: Self, input: I) -> ListOptions;
-    fn answer(q: Self, input: I, rows: Vec<Row<S>>) -> O;
-}
-
-/// Which keys of a view to read, and from where.
-@derive(Eq, Show, std.Json)
-pub struct ListOptions {
-    /// Only keys that sort after this one: the `next` of the page before.
-    pub after: str = ""
-    pub limit: u64 = 100
-    pub prefix: str = ""
-    /// Only states that contain this JSON, such as `{"status":"Open"}`: every member named here has
-    /// this value, inside nested objects too.
-    pub matching: Option<str> = .None
-}
-
-pub struct Row<S> { pub key: str, pub revision: u64, pub state: S }
-
-/// Changes history. Everything built from the events is brought in line, see `rewrite`.
+/// Changes history. Taps are told, so that what was built from the events can follow, see `rewrite`.
 pub trait Rewrite<E> {
     /// The event to keep in its place, or `None` to remove it. Given its own result, it must return
     /// it unchanged.

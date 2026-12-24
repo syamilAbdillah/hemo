@@ -50,7 +50,6 @@ pub struct Tx {
     priv loaded: Map<str, Instance>
     priv reads: Vec<Touched>
     priv known: Vec<Known>
-    priv reply: Option<str>
 }
 
 priv struct Touched {
@@ -93,7 +92,6 @@ priv fn Tx.touch(mut tx: Tx, kind: str, id: str, ask: Ask -> Answer) -> Result<u
     let found = false
     for a in ask(.About).about {
         if a.kind != kind { continue }
-        if a.feed { return invalid("$kind is a view, which takes no commands") }
         found = true
         state_version = a.state_version
         let listed = false
@@ -138,8 +136,8 @@ priv fn Tx.ctx(tx: Tx, i: u64) -> Ctx {
     Ctx { stream: r.stream.clone(), id: id_of(r.stream), version: r.version + r.entries.len(), now_ms: tx.now_ms, command_id: tx.command_id.clone(), actor: tx.actor.clone() }
 }
 
-/// Adds what `a` says was decided. With `views_only`, policies and taps never hear of it.
-priv fn Tx.add(mut tx: Tx, i: u64, ctx: Ctx, a: Answer, views_only: bool, ask: Ask -> Answer) -> Result<(), Stop> {
+/// Adds what `a` says was decided. With `old`, only consumers that want all history hear of it.
+priv fn Tx.add(mut tx: Tx, i: u64, ctx: Ctx, a: Answer, old: bool, ask: Ask -> Answer) -> Result<(), Stop> {
     if a.rejected is .Some(json) { return .Err(.Rejected(json.clone())) }
     if a.fault is .Some(why) { return invalid(why) }
     for json in a.events { if has_zero(json) { return invalid("a zero byte in an event") } }
@@ -148,13 +146,13 @@ priv fn Tx.add(mut tx: Tx, i: u64, ctx: Ctx, a: Answer, views_only: bool, ask: A
     let kind = tx.reads[i].kind.clone()
     let to = ask(.Routes { kind: kind.clone(), entries: entries.clone() })
     if to.fault is .Some(why) { return invalid(why) }
-    let views: Vec<str> = []
-    if views_only {
-        for x in ask(.About).about { if x.kind == kind { for c in x.consumers { if c.role == .View { views.push(c.name.clone()) } } } }
+    let want: Vec<str> = []
+    if old {
+        for x in ask(.About).about { if x.kind == kind { for c in x.consumers { if c.since == .Beginning { want.push(c.name.clone()) } } } }
     }
     for all in to.routes {
         let kept: Vec<Route> = []
-        for x in all { if !views_only || views.contains(x.consumer) { kept.push(x.clone()) } }
+        for x in all { if !old || want.contains(x.consumer) { kept.push(x.clone()) } }
         tx.reads[i].routes.push(move kept)
     }
     tx.reads[i].state = a.text.clone()
@@ -166,9 +164,7 @@ priv fn Tx.decide(mut tx: Tx, kind: str, id: str, command: str, ask: Ask -> Answ
     let i = tx.touch(kind, id, ask)?
     let ctx = tx.ctx(i)
     let a = ask(.Decide { kind: kind.clone(), state: .Some(tx.reads[i].state.clone()), command: command.clone(), ctx: ctx.clone() })
-    tx.add(i, ctx, a, false, ask)?
-    if a.reply is .Some(json) { tx.reply = .Some(json.clone()) }
-    .Ok(())
+    tx.add(i, ctx, a, false, ask)
 }
 
 /// The latest state of an instance, including what this transaction recorded.
@@ -178,16 +174,6 @@ pub fn Tx.state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: st
         .Ok(s) => .Ok(move s),
         .Err(_) => .Err(.Failed(.Corrupt(tx.reads[i].stream.clone()))),
     }
-}
-
-/// Records events without asking the aggregate's `decide`. Its invariants still hold.
-pub fn Tx.record<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut tx: Tx, h: Of<A, S, C, E, R>, id: str, events: Vec<E>) -> Result<(), Stop> needs { EventStore } {
-    let s = tx.state(h, id)?
-    let i = tx.touch(Aggregate.kind(h.it), id) { q => ask_one(h, q) }?
-    let ctx = tx.ctx(i)
-    let a = Answer.empty()
-    advance(h, s, events, ctx, mut a)
-    tx.add(i, ctx, a, false) { q => ask_one(h, q) }
 }
 
 /// Lets an aggregate decide a command inside the transaction. A rejection rejects the whole.
@@ -237,7 +223,7 @@ priv fn try_tx(home: str, command_id: str, command: str, first: Vec<str>, o: Sen
         }
         let tx = Tx {
             command_id: command_id.clone(), actor: o.actor.clone(), root: if o.root == "" { command_id.clone() } else { o.root.clone() },
-            now_ms: loaded.now_ms, loaded: Map.new(), reads: [], known: [], reply: .None,
+            now_ms: loaded.now_ms, loaded: Map.new(), reads: [], known: [],
         }
         for i in 0..streams.len() { tx.loaded.insert(streams[i].clone(), loaded.instances[i].clone()) }
         let refusal: Option<str> = .None
@@ -250,7 +236,7 @@ priv fn try_tx(home: str, command_id: str, command: str, first: Vec<str>, o: Sen
                 refusal = .Some(why.clone())
             }
         }
-        let receipt = Receipt { command: command.clone(), recorded: [], rejected: refusal.clone(), reply: tx.reply.clone() }
+        let receipt = Receipt { command: command.clone(), recorded: [], rejected: refusal.clone() }
         let parts: Vec<Part> = []
         for r in tx.reads {
             // Also when nothing is recorded: the commit then checks that what was read is the latest.
@@ -311,34 +297,6 @@ pub fn send<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Js
     typed<R>(run_tx("$kind/$id", command_id, json, [], o) { mut tx => tx.decide(kind, id, json) { q => ask_one(h, q) } })
 }
 
-/// Like `send`, for an aggregate that answers. The answer is stored: a repeated command gets the same.
-pub fn call<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, O: std.Json>(
-    h: Of<A, S, C, E, R>, command_id: str, c: C, o: SendOptions = SendOptions {},
-) -> Result<(O, Receipt), SendError<R>> needs { EventStore } {
-    let kind = Aggregate.kind(h.it)
-    let id = Keyed.key(c)
-    let json = std.json.encode<C>(c)
-    let sent = typed<R>(run_tx("$kind/$id", command_id, json, [], o) { mut tx => decide_and_reply<A, S, C, E, R, O>(mut tx, h, id, c, json) })
-    match move sent {
-        .Err(e) => .Err(move e),
-        .Ok(receipt) => match move (try std.json.decode<O>(receipt.reply ?? "")) {
-            .Ok(reply) => .Ok((move reply, move receipt)),
-            .Err(_) => .Err(.Corrupt("the reply does not decode")),
-        },
-    }
-}
-
-priv fn decide_and_reply<A: Aggregate<S, C, E, R> + Subscribers<C, E> + Replies<S, C, O>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, O: std.Json>(
-    mut tx: Tx, h: Of<A, S, C, E, R>, id: str, c: C, json: str,
-) -> Result<(), Stop> needs { EventStore } {
-    let i = tx.touch(Aggregate.kind(h.it), id) { q => ask_one(h, q) }?
-    let ctx = tx.ctx(i)
-    tx.decide(Aggregate.kind(h.it), id, json) { q => ask_one(h, q) }?
-    let s = tx.state(h, id)?
-    tx.reply = .Some(std.json.encode<O>(Replies.reply(h.it, s, c, ctx)))
-    .Ok(())
-}
-
 /// Sends a command that is still JSON to whichever aggregate of `m` is called `kind`. The rejection is
 /// JSON too.
 pub fn send_json<M: Model>(m: M, kind: str, command_id: str, command: str, o: SendOptions = SendOptions {}) -> Result<Receipt, SendError<str>> needs { EventStore } {
@@ -354,47 +312,23 @@ pub fn key_json<M: Model>(m: M, kind: str, command: str) -> Option<str> {
     if key.known && key.fault is .None { .Some(key.text.clone()) } else { .None }
 }
 
-/// Like `send`, for a command that several instances of one aggregate must agree on. All or nothing.
-pub fn send_across<X: Decision<D, S, E, R>, D: std.Json, A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
-    x: X, h: Of<A, S, C, E, R>, command_id: str, c: D, o: SendOptions = SendOptions {},
-) -> Result<Receipt, SendError<R>> needs { EventStore } {
-    let keys = Decision.keys(x, c)
-    for i in 0..keys.len() {
-        for j in 0..i { if keys[i] == keys[j] { return .Err(.Invalid("the decision reads ${keys[i]} twice")) } }
-    }
-    if keys.len() == 0 { return .Err(.Invalid("the decision reads nothing")) }
-    let kind = Aggregate.kind(h.it)
-    let streams: Vec<str> = []
-    for key in keys { streams.push("$kind/$key") }
-    typed<R>(run_tx(streams[0], command_id, std.json.encode<D>(c), streams, o) { mut tx => decide_across<X, D, A, S, C, E, R>(mut tx, x, h, keys, c) })
-}
-
-priv fn decide_across<X: Decision<D, S, E, R>, D, A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
-    mut tx: Tx, x: X, h: Of<A, S, C, E, R>, keys: Vec<str>, c: D,
-) -> Result<(), Stop> needs { EventStore } {
-    let states: Vec<S> = []
-    for key in keys { states.push(tx.state(h, key)?) }
-    match move Decision.decide(x, states, c, tx.now_ms) {
-        .Err(why) => .Err(reject<R>(why)),
-        .Ok(all) => {
-            if all.len() != keys.len() { return invalid("the decision must answer for every key") }
-            for i in 0..keys.len() { tx.record(h, keys[i], all[i])? }
-            .Ok(())
-        }
-    }
-}
-
-/// A decision over any instances of any aggregates, committed as a whole.
+/// Commands to any instances of any aggregates, committed as a whole. Each aggregate still decides its
+/// own, and one rejection rejects all. Every instance must be free at the same moment, so prefer a policy
+/// or a saga where the others may follow a little later.
 ///
-/// `body` reads with `tx.state`, writes with `tx.record` or `tx.send`, and gives up with
-/// `.Err(hemo.reject(why))`. It runs again if someone else changed what it read, so it must have no
-/// other effects. `name` and `command_id` identify the request, `command` is everything it depends on.
+/// `body` reads with `tx.state`, changes with `tx.send`, and can give up with `.Err(hemo.reject(why))`. A
+/// rejection from `tx.send` must be an `R` too, or be made one. It runs again if someone else changed
+/// what it read, so it must have no other effects.
+///
+/// `name` and `command_id` identify the request, whichever instances it is about: put the sender's
+/// instance in the id if two of them may pick the same one. `command` is everything it depends on.
 pub fn transact<R: std.Json>(name: str, command_id: str, command: str, o: SendOptions, body: (mut Tx) -> Result<(), Stop>) -> Result<Receipt, SendError<R>> needs { EventStore } {
     typed<R>(run_tx("decision/$name", command_id, command, [], o, body))
 }
 
 /// Records history from elsewhere, each event with its own time, as if it had just been decided.
-/// Views get the events; policies and taps do not, as what they would do was done long ago.
+/// Taps that start at the `Beginning` get the events; policies and other taps do not, as what they
+/// would do was done long ago.
 ///
 /// `expected` is the version the instance must have, 0 for a new one.
 pub fn import_history<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(
@@ -428,7 +362,8 @@ priv fn import_all<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C:
 
 pub struct Current<S> { pub version: u64, pub state: S }
 
-/// The latest state of an instance, not a view of it.
+/// The latest state of an instance. For programs that decide, and for tests: what people look at
+/// belongs in a projection.
 pub fn state<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, id: str) -> Current<S> needs { EventStore } fails { StoreError } {
     let kind = Aggregate.kind(h.it)
     let stream = "$kind/$id"
@@ -444,9 +379,13 @@ pub struct Past<E> { pub meta: Meta, pub event: E }
 pub fn events<A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(h: Of<A, S, C, E, R>, id: str, after: u64 = 0, limit: u64 = 100) -> Vec<Past<E>> needs { EventStore } fails { StoreError } {
     let out: Vec<Past<E>> = []
     for x in EventStore.history("${Aggregate.kind(h.it)}/$id", after, std.i64.MAX.to_u64(), limit)? {
-        out.push(Past { meta: x.meta.clone(), event: std.json.decode<E>(x.event) ?? fail StoreError.Corrupt("event does not decode: ${x.meta.stream} ${x.meta.seq}") })
+        out.push(past<E>(x)?)
     }
     out
+}
+
+priv fn past<E: std.Json>(x: Entry) -> Past<E> fails { StoreError } {
+    Past { meta: x.meta.clone(), event: std.json.decode<E>(x.event) ?? fail StoreError.Corrupt("event does not decode: ${x.meta.stream} ${x.meta.seq}") }
 }
 
 /// Sends `c` once at `at_ms`, milliseconds since 1970. Another call with the same `id` replaces it

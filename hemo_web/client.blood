@@ -19,10 +19,10 @@ pub enum CallError<R> {
     Failed(str)
 }
 
-/// What `at_least` needs to know of a command that was sent.
+/// Names a command that was sent, for `caught_up` on the server.
 pub fn Sent.mark(s: Sent) -> str { "${s.stream}:${s.version}" }
 
-priv fn escape(s: str) -> str {
+pub fn escape(s: str) -> str {
     let out = ""
     std.enc.push_percent(mut out, s, .Component)
     out
@@ -47,49 +47,8 @@ pub fn Site.send<A: hemo.Aggregate<S, C, E, R>, S, C: std.Json, E, R: std.Json>(
     go<Sent, R>(site, req.with_header("Idempotency-Key", id) ?? return .Err(.Failed("the id has characters a header cannot have")))
 }
 
-/// One key of a view, `None` if it has none. With `at_least`, from `Sent.mark`, it is refused with
-/// `not_yet` while the view does not show that command: see `read_after`.
-pub fn Site.read<V: hemo.View<S, E>, S: std.Json, E>(site: Site, v: V, key: str, at_least: str = "") -> Result<Option<hemo.Row<S>>, CallError<hemo.NoRejection>> needs { http.Call } {
-    let url = "${site.url}/views/${escape(hemo.View.name(v))}?key=${escape(key)}"
-    if at_least != "" { url = "$url&at_least=${escape(at_least)}" }
-    match move get<hemo.Snapshot>(site, url) {
-        .Ok(s) => .Ok(.Some(row<S>(s)?)),
-        .Err(.Refused { status: 404, .. }) => .Ok(.None),
-        .Err(e) => .Err(move e),
-    }
-}
-
-/// `read`, once the view shows the command. `not_yet` after `max_ms`.
-pub fn Site.read_after<V: hemo.View<S, E>, S: std.Json, E>(site: Site, v: V, key: str, s: Sent, max_ms: u64 = 10_000) -> Result<Option<hemo.Row<S>>, CallError<hemo.NoRejection>> needs { http.Call, std.sys.Clock } {
-    let slept: u64 = 0
-    while true {
-        match move site.read(v, key, s.mark()) {
-            .Err(.Refused { error, status, detail }) => {
-                if error != "not_yet" || slept >= max_ms { return .Err(.Refused { status, error: error.clone(), detail: detail.clone() }) }
-            }
-            other => return move other,
-        }
-        std.sys.Clock.sleep(std.time.millis(100))
-        slept += 100
-    }
-    .Err(.Failed("unreachable"))
-}
-
-pub fn Site.list<V: hemo.View<S, E>, S: std.Json, E>(site: Site, v: V, o: hemo.ListOptions = hemo.ListOptions {}) -> Result<hemo.Page<S>, CallError<hemo.NoRejection>> needs { http.Call } {
-    let url = "${site.url}/views/${escape(hemo.View.name(v))}?after=${escape(o.after)}&limit=${o.limit}&prefix=${escape(o.prefix)}"
-    if o.matching is .Some(json) { url = "$url&matching=${escape(json)}" }
-    let got = get<Rows>(site, url)?
-    let rows: Vec<hemo.Row<S>> = []
-    for x in got.rows { rows.push(row<S>(x)?) }
-    .Ok(hemo.Page { rows: move rows, next: got.next.clone() })
-}
-
-pub fn Site.ask<Q: hemo.Query<I, S, O>, I: std.Json, S, O: std.Json>(site: Site, q: Q, input: I) -> Result<O, CallError<hemo.NoRejection>> needs { http.Call } {
-    go<O, hemo.NoRejection>(site, http.ClientRequest.post("${site.url}/queries/${escape(hemo.Query.name(q))}").with_json(input))
-}
-
 pub fn Site.events<A: hemo.Aggregate<S, C, E, R>, S, C, E: std.Json, R>(site: Site, h: hemo.Of<A, S, C, E, R>, id: str, after: u64 = 0, limit: u64 = 100) -> Result<Vec<hemo.Past<E>>, CallError<hemo.NoRejection>> needs { http.Call } {
-    let got = get<Items>(site, "${site.url}/events/${escape(hemo.Aggregate.kind(h.it))}?id=${escape(id)}&after=$after&limit=$limit")?
+    let got = site.get<Items>("/events/${escape(hemo.Aggregate.kind(h.it))}?id=${escape(id)}&after=$after&limit=$limit")?
     let out: Vec<hemo.Past<E>> = []
     for x in got.items {
         match move (try std.json.decode<E>(x.event)) {
@@ -100,11 +59,5 @@ pub fn Site.events<A: hemo.Aggregate<S, C, E, R>, S, C, E: std.Json, R>(site: Si
     .Ok(out)
 }
 
-priv fn get<T: std.Json>(site: Site, url: str) -> Result<T, CallError<hemo.NoRejection>> needs { http.Call } { go<T, hemo.NoRejection>(site, http.ClientRequest.get(url)) }
-
-priv fn row<S: std.Json>(x: hemo.Snapshot) -> Result<hemo.Row<S>, CallError<hemo.NoRejection>> {
-    match move (try std.json.decode<S>(x.state)) {
-        .Ok(s) => .Ok(hemo.Row { key: x.key.clone(), revision: x.revision, state: move s }),
-        .Err(_) => .Err(.Failed("the state of ${x.key} does not decode")),
-    }
-}
+/// Reads one of the program's own routes. `path` starts with a slash; put what is in it through `escape`.
+pub fn Site.get<T: std.Json>(site: Site, path: str) -> Result<T, CallError<hemo.NoRejection>> needs { http.Call } { go<T, hemo.NoRejection>(site, http.ClientRequest.get("${site.url}$path")) }

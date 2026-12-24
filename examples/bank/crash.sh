@@ -33,8 +33,8 @@ S=(); for p in a:b b:c c:d d:e e:f f:g g:h h:a; do sender ${p%:*} ${p#*:} & S+=(
 kills=0
 for t in $(seq 60); do
   i=$((RANDOM % 4)); kill -9 "${W[$i]}"; worker $i; kills=$((kills + 1)); sleep 0.1
-  [ "$t" = 20 ] && { ./domain uninstall totals >/dev/null; ./domain install & I=$!; sleep 0.05; kill -9 $I 2>/dev/null; ./domain install; }
-  [ "$t" = 40 ] && { ./domain rebuild totals & }
+  [ "$t" = 20 ] && { ./domain uninstall summaries >/dev/null; ./domain install & I=$!; sleep 0.05; kill -9 $I 2>/dev/null; ./domain install; }
+  [ "$t" = 40 ] && { (echo "replay under load:     $(./domain replay summaries)") & }
   [ "$t" = 45 ] && { (for _ in 1 2 3 4 5; do ./domain rename nobody gone | tee -a "$T/rename.log" | grep -q '^ok' && break; done) & }
   [ "$t" = 30 ] && { pg_ctl -D "$T/pg" stop -m immediate >/dev/null; sleep 0.5; pg_up; echo "postgres crashed and restarted"; }
 done
@@ -49,12 +49,15 @@ echo "orders:                $(Q "select state->>'status', count(*) from instanc
 echo "scheduled deposits:    $(Q "select count(*) from events where command_id like 'later-%'") (expected 80)"
 echo "transfers:             sent $(sum Sent), received $(sum Received), refunded $(sum Refunded) (expected 640, 512, 136: 128 and 8 for trips)"
 echo "trips:                 $(Q "select state->>'phase', count(*) from instances where kind = 'trip' group by 1 order by 1" | tr '\n' ' ') (expected Done|8 Failed|8)"
+echo "moves:                 $(Q "select count(distinct command_id) from events where command_id ~ '^./m[0-9]+$'") (expected 40)"
 echo "renamed under load:    $(tail -1 "$T/rename.log")"
 echo "unfunded timers left:  $(Q "select count(*) from timers where done_at is null and id not like '%confirm-timeout'") (expected 1, for boss-pays)"
 echo "audit, distinct:       $(sort -u "$AUDIT_LOG" | wc -l) (expected all $(Q "select count(*) from events where stream like 'account/%'"))"
 echo "audit, repeated lines: $(($(wc -l < "$AUDIT_LOG") - $(sort -u "$AUDIT_LOG" | wc -l)))"
 echo "audit, out of order:   $(awk '!seen[$0]++ { if ($2 <= last[$1]) bad++; last[$1] = $2 } END { print bad + 0 }' "$AUDIT_LOG")"
-echo "totals view:           $(./domain total) (in minus out: expected 824)"
+echo "projection:            $(./domain total) (in minus out: expected 824)"
+wrong() { Q "select count(*) from instances i left join bank.summaries s on i.stream = 'account/' || s.id where i.kind = 'account' and coalesce(s.total_in - s.total_out, 0) <> (i.state->>'balance')::int"; }
+echo "projection, wrong:     $(wrong) (expected 0 accounts, although the tap was installed twice and replayed once)"
 
 echo "--- one event that does not decode"
 kill -9 "${W[@]}"; sleep 1.1
@@ -75,8 +78,8 @@ echo "--- shorter histories, and an account that is gone"
 drained ""; before=$(Q "select sum((state->>'balance')::int) from instances where kind = 'account'")
 ./domain compact 10; echo "events left:           $(Q "select count(*) from events where stream like 'account/%'"), balances $before -> $(Q "select sum((state->>'balance')::int) from instances where kind = 'account'")"
 ./domain erase a; drained ""
-echo "traces of a:           $(Q "select (select count(*) from events where stream = 'account/a') + (select count(*) from receipts where stream = 'account/a') + (select count(*) from consumer_keys where stream = 'account/a' and consumer in ('summaries', 'milestones'))") (expected 0)"
-./domain erase bad; ./domain deposit b after 1; sleep 1; echo "still works:           $(./domain show b)"
+echo "traces of a:           $(Q "select (select count(*) from events where stream = 'account/a') + (select count(*) from receipts where stream = 'account/a') + (select count(*) from bank.summaries where id = 'a' and movements > 0)") (expected 0)"
+./domain erase bad; ./domain deposit b after 1; sleep 1; echo "still works:           $(./domain show b)"; drained ""; echo "projection, wrong:     $(wrong) (expected 0)"
 echo "--- a clean stop, and pruning"
 kill -TERM "${W[0]}"; for _ in $(seq 30); do kill -0 "${W[0]}" 2>/dev/null || break; sleep 0.1; done
 kill -0 "${W[0]}" 2>/dev/null && echo "STILL RUNNING" || echo "worker stopped"

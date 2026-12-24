@@ -11,17 +11,15 @@ pub enum Reach {
 /// Puts `r`'s answers in place of the stored events of `kind`, and returns how many changed.
 ///
 /// Numbers never change; a removed event leaves a gap. States are folded again, and refused if they
-/// break an invariant. Views follow: one with `one_stream_per_key` folds the keys it had again, any
-/// other is emptied and rebuilt before this returns. They are then what the history that is left gives:
-/// what they kept of events that were compacted before is gone. Taps get the changed events, with `change` set.
+/// break an invariant. Taps get the changed events, with `change` set. What they built elsewhere is
+/// theirs to correct: until they have, it shows the old text.
 ///
 /// Policies are not told: what they did is events of its own, so rewrite those too. An event that one
 /// has yet to handle is not changed, since that could make it act twice or never: this waits for the
-/// workers, and fails with `Invalid` after `patience` tries of a fifth of a second. The events a view
-/// emits are a kind of their own, named after the view. Rejections, replies, commands that wait for
-/// their time, logs and backups are not reached.
+/// workers, and fails with `Invalid` after `patience` tries of a fifth of a second. Rejections,
+/// commands that wait for their time, logs and backups are not reached.
 ///
-/// Safe to repeat. If it is interrupted, repeat it: until then, views may show the old text or nothing.
+/// Safe to repeat. If it is interrupted, repeat it.
 pub fn rewrite<M: Model, W: Rewrite<E>, E: std.Json>(m: M, kind: str, which: Reach, r: W, patience: u64 = 50) -> u64 needs { EventStore } fails { StoreError } {
     let about = about_kind(m, kind)?
     let changed: u64 = 0
@@ -35,12 +33,11 @@ pub fn rewrite<M: Model, W: Rewrite<E>, E: std.Json>(m: M, kind: str, which: Rea
             }
         }
     }
-    refill_wiped(m, about)?
     changed
 }
 
-/// Removes an instance: its events, its state and the receipts kept with it. Views, taps and the rest
-/// as in `rewrite`. A command sent to it later starts from the initial state. Safe to repeat.
+/// Removes an instance: its events, its state and the receipts kept with it. Taps and the rest as in
+/// `rewrite`: data about the instance that a tap keeps elsewhere goes when the tap handles `Removed`. A command sent to it later starts from the initial state. Safe to repeat.
 pub fn erase<M: Model>(m: M, kind: str, id: str, patience: u64 = 50) -> u64 needs { EventStore } fails { StoreError } {
     let about = about_kind(m, kind)?
     let stream = "$kind/$id"
@@ -51,21 +48,24 @@ pub fn erase<M: Model>(m: M, kind: str, id: str, patience: u64 = 50) -> u64 need
         n = old.len()
         if n == 0 || replaced(replacement(m, about, stream, version, old, [], true)?, mut left)? { break }
     }
-    refill_wiped(m, about)?
     n
 }
 
 priv fn about_kind<M: Model>(m: M, kind: str) -> About fails { StoreError } {
     for a in answer(m, .About).about {
-        if a.kind != kind { continue }
-        for c in a.consumers { if c.role == .View && !c.own && c.target is .Some(_) { fail StoreError.Invalid("${c.name} emits events and mixes streams, so it cannot be folded again") } }
-        return a.clone()
+        if a.kind == kind { return a.clone() }
     }
     fail StoreError.Invalid("the model has no $kind")
 }
 
-priv fn refill_wiped<M: Model>(m: M, a: About) needs { EventStore } fails { StoreError } {
-    for c in a.consumers { if c.role == .View && !c.own { let _ = install_one(m, a.kind, c)? } }
+/// All that is recorded of an instance now, and its version. For a tap that has to fold a stream again
+/// after a rewrite: the result stands for every event up to that version. After a `compact` that is only
+/// the summary.
+pub fn whole_history<A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(h: Of<A, S, C, E, R>, id: str) -> (u64, Vec<Past<E>>) needs { EventStore } fails { StoreError } {
+    let (version, all) = whole("${Aggregate.kind(h.it)}/$id")?
+    let out: Vec<Past<E>> = []
+    for x in all { out.push(past<E>(x)?) }
+    (version, move out)
 }
 
 priv fn whole(stream: str) -> (u64, Vec<Entry>) needs { EventStore } fails { StoreError } {
@@ -124,18 +124,15 @@ priv fn rewrite_one<M: Model, W: Rewrite<E>, E: std.Json>(m: M, about: About, st
 priv fn replacement<M: Model>(m: M, about: About, stream: str, version: u64, old: Vec<Entry>, new: Vec<Entry>, forget: bool) -> Replace fails { StoreError } {
     let state = answer(m, .Fold { kind: about.kind.clone(), state: .None, entries: new.clone() })
     let was = answer(m, .Routes { kind: about.kind.clone(), entries: old.clone() })
-    let now = answer(m, .Routes { kind: about.kind.clone(), entries: new.clone() })
-    for a in [state.fault.clone(), was.fault.clone(), now.fault.clone()] { if a is .Some(why) { fail StoreError.Corrupt(why.clone()) } }
+    for a in [state.fault.clone(), was.fault.clone()] { if a is .Some(why) { fail StoreError.Corrupt(why.clone()) } }
     if state.rejected is .Some(why) { fail StoreError.Invalid("$stream would break a rule: $why") }
     let out = Replace {
         kind: about.kind.clone(), stream: stream.clone(), expected: version, state_version: about.state_version, state: state.text.clone(),
-        remove: [], put: [], notify: [], own: [], refold: [], wipe: [], forget, after: [],
+        remove: [], put: [], notify: [], forget, after: [],
     }
     let taps: Vec<str> = []
     for c in about.consumers {
-        if c.role == .Tap { taps.push(c.name.clone()) }
-        if c.role == .Policy { out.after.push(c.name.clone()) }
-        if c.role == .View { if c.own { out.own.push(c.name.clone()) } else { out.wipe.push(c.name.clone()) } }
+        match c.role { .Tap => taps.push(c.name.clone()), .Policy => out.after.push(c.name.clone()) }
     }
     let j: u64 = 0
     for i in 0..old.len() {
@@ -151,26 +148,15 @@ priv fn replacement<M: Model>(m: M, about: About, stream: str, version: u64, old
         }
         for r in was.routes[i] { if taps.contains(r.consumer) { out.notify.push((seq, change, r.clone())) } }
     }
-    for i in 0..new.len() { for r in now.routes[i] { if out.own.contains(r.consumer) { refold_key(mut out.refold, r, new[i].meta.seq) } } }
     out
-}
-
-priv fn refold_key(mut all: Vec<Refold>, r: Route, seq: u64) {
-    for x in mut all {
-        if x.consumer == r.consumer && x.key == r.key {
-            x.seqs.push(seq)
-            return
-        }
-    }
-    all.push(Refold { consumer: r.consumer.clone(), key: r.key.clone(), seqs: [seq] })
 }
 
 /// Puts `k`'s summary in place of an instance's events, if it has more than `more_than`. False if it
 /// has not, or if a consumer has yet to handle one of them: then try later.
 ///
 /// `archive` gets the events first, maybe more than once: name what it writes after the stream and the
-/// first and last number. Consumers are not told and keep what they built. A view that is installed or
-/// rebuilt later sees only the summary, so its `evolve` must know what to do with it.
+/// first and last number. Consumers are not told and keep what they built. A tap that is installed or
+/// replayed later sees only the summary, so it must know what to do with it.
 pub fn compact<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json, K: Compaction<S, E>>(
     h: Of<A, S, C, E, R>, k: K, id: str, more_than: u64, archive: Vec<Entry> -> Result<(), str>,
 ) -> bool needs { EventStore } fails { StoreError } {
@@ -194,7 +180,7 @@ pub fn compact<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std
     for x in old { if x.meta.seq + summary.len() <= last.seq { remove.push(x.meta.seq) } }
     let done = try EventStore.replace(Replace {
         kind: move kind, stream: move stream, expected: version, state_version: Aggregate.state_version(h.it), state: move state,
-        remove: move remove, put: move new, notify: [], own: [], refold: [], wipe: [], forget: false, after: move everyone,
+        remove: move remove, put: move new, notify: [], forget: false, after: move everyone,
     })
     match done { .Ok(ok) => ok, .Err(.Conflict) => false, .Err(e) => fail e.clone() }
 }

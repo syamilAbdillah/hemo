@@ -3,25 +3,11 @@ namespace hemo
 
 priv struct Queued { consumer: str, key: str, item: Delivery, since_ns: u64 }
 
-priv struct Slot {
-    /// The stream that made the key.
-    stream: str
-    lease: u64
-    attempts: u64
-    claims: u64
-    ready_ns: u64
-    /// Survives `restart`, so that readers see the old state until the new one is folded.
-    state: Option<str>
-    revision: u64
-    restart: bool
-    error: Option<str>
-}
-
-priv fn new_slot(stream: str) -> Slot { Slot { stream: stream.clone(), lease: 0, attempts: 0, claims: 10, ready_ns: 0, state: .None, revision: 0, restart: false, error: .None } }
+priv struct Slot { lease: u64, attempts: u64, claims: u64, ready_ns: u64, error: Option<str> }
 
 priv struct Timer { due: Due, claims: u64, ready_ns: u64, done: bool, error: Option<str> }
 
-priv struct Member { kind: str, consumer: str, ready: bool, wiped: bool }
+priv struct Member { kind: str, consumer: str, ready: bool, closed: bool }
 
 priv struct Memory {
     instances: Map<str, Instance>
@@ -33,7 +19,7 @@ priv struct Memory {
     consumers: Vec<Member>
     /// Subject to key; empty once shredded.
     vault: Map<str, str>
-    /// Delivery ids, leases and revisions.
+    /// Delivery ids and leases.
     next_id: u64
 }
 
@@ -96,7 +82,7 @@ priv fn mem_queue(mut m: Memory, consumer: str, key: str, x: Entry, change: Chan
     let id = mem_id(mut m)
     m.queue.push(Queued { consumer: consumer.clone(), key: key.clone(), item: Delivery { id, change, meta: x.meta.clone(), event: x.event.clone() }, since_ns: now })
     let slot = pair(consumer, key)
-    if !m.slots.contains(slot) { m.slots.insert(move slot, new_slot(x.meta.stream)) }
+    if !m.slots.contains(slot) { m.slots.insert(move slot, Slot { lease: 0, attempts: 0, claims: 10, ready_ns: 0, error: .None }) }
 }
 
 priv fn mem_claim(mut m: Memory, consumer: str, o: ClaimOptions, now: u64) -> Option<Batch> {
@@ -120,28 +106,20 @@ priv fn mem_claim(mut m: Memory, consumer: str, o: ClaimOptions, now: u64) -> Op
     let .Some(old) = m.slots.get_cloned(pair(consumer, k)) else { return .None }
     let lease = mem_id(mut m)
     let attempts = old.attempts + 1
-    let state = if old.restart { Option<str>.None } else { old.state.clone() }
     m.slots.insert(pair(consumer, k), Slot { lease, attempts, claims: o.claims, ready_ns: now + o.lease_ms * MS, ..old })
-    .Some(Batch { consumer: consumer.clone(), key: k.clone(), lease, attempts, state: move state, items: move items })
+    .Some(Batch { consumer: consumer.clone(), key: k.clone(), lease, attempts, items: move items })
 }
 
-priv fn mem_ack(mut m: Memory, b: Batch, from: u64, count: u64, state: Option<str>, keep_ms: u64, emit: Option<Commit>, now: u64) -> Result<(), StoreError> {
+priv fn mem_ack(mut m: Memory, b: Batch, from: u64, count: u64, keep_ms: u64, now: u64) -> bool {
     let slot = pair(b.consumer, b.key)
-    let .Some(old) = m.slots.get_cloned(slot) else { return .Err(.Conflict) }
-    if old.lease != b.lease { return .Err(.Conflict) }
-    if emit is .Some(c) { mem_commit(mut m, c, now)? }
-    let new = Slot { attempts: 0, ready_ns: now + keep_ms * MS, error: .None, ..old }
-    if state is .Some(json) {
-        new.state = .Some(json.clone())
-        new.revision = mem_id(mut m)
-        new.restart = false
-    }
-    m.slots.insert(move slot, move new)
+    let .Some(old) = m.slots.get_cloned(slot) else { return false }
+    if old.lease != b.lease { return false }
+    m.slots.insert(move slot, Slot { attempts: 0, ready_ns: now + keep_ms * MS, error: .None, ..old })
     for i in from..from + count {
         let id = b.items[i].id
         m.queue.retain { q => q.item.id != id }
     }
-    .Ok(())
+    true
 }
 
 priv fn mem_nack(mut m: Memory, b: Batch, why: str, delay_ms: u64, now: u64) -> bool {
@@ -156,51 +134,6 @@ priv fn mem_revive(mut m: Memory, slot: str) -> bool {
     let .Some(old) = m.slots.get_cloned(slot) else { return false }
     m.slots.insert(slot.clone(), Slot { attempts: 0, ready_ns: 0, ..old })
     true
-}
-
-priv fn mem_read(m: Memory, consumer: str, key: str) -> Option<Snapshot> {
-    match m.slots.get_view(pair(consumer, key)) {
-        .Some(s) => match s.state { .Some(json) => .Some(Snapshot { key: key.clone(), revision: s.revision, state: json.clone() }), .None => .None },
-        .None => .None,
-    }
-}
-
-priv fn mem_list(m: Memory, consumer: str, o: ListOptions) -> Vec<Snapshot> {
-    let prefix = pair(consumer, "")
-    let keys: Vec<str> = []
-    for slot in m.slots.keys_view() {
-        if !slot.starts_with(prefix) { continue }
-        let key = slot[prefix.len()..slot.len()].clone()
-        if key > o.after && key.starts_with(o.prefix) { keys.push(move key) }
-    }
-    keys.sort()
-    let wanted: Option<std.json.Value> = match o.matching { .None => .None, .Some(json) => (try std.json.Value.parse(json)).ok() }
-    let out: Vec<Snapshot> = []
-    for key in keys {
-        if out.len() >= o.limit { break }
-        let .Some(x) = mem_read(m, consumer, key) else { continue }
-        if wanted is .Some(w) {
-            let have = std.json.Value.parse(x.state) ?? continue
-            if !contains(have, w) { continue }
-        }
-        out.push(move x)
-    }
-    out
-}
-
-/// What `@>` does in Postgres, except that lists must be equal.
-priv fn contains(have: std.json.Value, want: std.json.Value) -> bool {
-    match want {
-        .Object { keys, .. } => {
-            for i in 0..want.len() {
-                let .Some(w) = want.get_view(keys[i]) else { return false }
-                let .Some(h) = have.get_view(keys[i]) else { return false }
-                if !contains(h, w) { return false }
-            }
-            have.is_object()
-        }
-        _ => have == want,
-    }
 }
 
 priv fn mem_seen(m: Memory, consumer: str, stream: str, version: u64) -> bool {
@@ -262,8 +195,8 @@ priv fn mem_revive_timer(mut m: Memory, kind: str, id: str) -> bool {
 }
 
 priv fn mem_register(mut m: Memory, kind: str, consumer: str) -> Installed {
-    for i in m.consumers { if i.kind == kind && i.consumer == consumer { return if i.ready { .Open } else if i.wiped { .Wiped } else { .New } } }
-    m.consumers.push(Member { kind: kind.clone(), consumer: consumer.clone(), ready: false, wiped: false })
+    for i in m.consumers { if i.kind == kind && i.consumer == consumer { return if i.ready { .Open } else if i.closed { .Closed } else { .New } } }
+    m.consumers.push(Member { kind: kind.clone(), consumer: consumer.clone(), ready: false, closed: false })
     .New
 }
 
@@ -319,30 +252,6 @@ priv fn mem_replace(mut m: Memory, r: Replace, now: u64) -> Result<bool, StoreEr
         let gone = Entry { meta: Meta { stream: r.stream.clone(), seq: x.0, at_ms: 0, command_id: "", actor: "", root: "" }, event: "" }
         if mem_installed(m, r.kind, x.2.consumer) { mem_queue(mut m, x.2.consumer, x.2.key, mem_event(m, r.stream, x.0) ?? gone, x.1, now) }
     }
-    for consumer in r.own {
-        let prefix = pair(consumer, "")
-        let gone: Vec<str> = []
-        for k in m.slots.keys_view() {
-            if !k.starts_with(prefix) { continue }
-            let .Some(s) = m.slots.get_view(k) else { continue }
-            let kept = s.stream != r.stream
-            for f in r.refold { if k == pair(f.consumer, f.key) { kept = true } }
-            if !kept { gone.push(k.clone()) }
-        }
-        for k in gone { let _ = m.slots.remove(k) }
-        m.queue.retain { q => q.consumer != consumer || q.item.meta.stream != r.stream || m.slots.contains(pair(consumer, q.key)) }
-    }
-    for f in r.refold {
-        if !mem_installed(m, r.kind, f.consumer) { continue }
-        let slot = pair(f.consumer, f.key)
-        let new_ones: Vec<u64> = []
-        for q in m.queue { if q.consumer == f.consumer && q.key == f.key && q.item.change == .New { new_ones.push(q.item.meta.seq) } }
-        m.queue.retain { q => !(q.consumer == f.consumer && q.key == f.key) }
-        let old = m.slots.get_cloned(slot) ?? new_slot(r.stream)
-        m.slots.insert(move slot, Slot { lease: mem_id(mut m), attempts: 0, ready_ns: 0, restart: true, ..old })
-        for seq in f.seqs { if mem_event(m, r.stream, seq) is .Some(e) { mem_queue(mut m, f.consumer, f.key, e, if new_ones.contains(seq) { .New } else { .Replayed }, now) } }
-    }
-    for consumer in r.wipe { mem_wipe(mut m, consumer) }
     if r.forget { mem_drop_prefix(mut m.receipts, pair(r.stream, "")) }
     .Ok(true)
 }
@@ -353,18 +262,18 @@ priv fn mem_drop_prefix<T>(mut all: Map<str, T>, prefix: str) {
     for k in gone { let _ = all.remove(k) }
 }
 
-priv fn mem_wipe(mut m: Memory, consumer: str) {
-    for i in mut m.consumers { if i.consumer == consumer { i.ready = false; i.wiped = true } }
+priv fn mem_close(mut m: Memory, consumer: str) {
+    for i in mut m.consumers { if i.consumer == consumer { i.ready = false; i.closed = true } }
     m.queue.retain { q => q.consumer != consumer }
     mem_drop_prefix(mut m.slots, pair(consumer, ""))
 }
 
 priv fn mem_open(mut m: Memory, kind: str, consumer: str) {
-    for i in mut m.consumers { if i.kind == kind && i.consumer == consumer { i.ready = true; i.wiped = false } }
+    for i in mut m.consumers { if i.kind == kind && i.consumer == consumer { i.ready = true; i.closed = false } }
 }
 
 priv fn mem_uninstall(mut m: Memory, consumer: str) {
-    mem_wipe(mut m, consumer)
+    mem_close(mut m, consumer)
     m.consumers.retain { i => i.consumer != consumer }
 }
 
@@ -425,17 +334,15 @@ pub layer EventStore.Memory: EventStore needs { std.sys.Clock } {
         let now = std.sys.Clock.now()
         db.with_mutex { mut m => mem_claim(mut m, consumer, o, now) }
     }
-    fn ack(b: Batch, from: u64, count: u64, state: Option<str>, keep_ms: u64, emit: Option<Commit>) -> () fails { StoreError } {
+    fn ack(b: Batch, from: u64, count: u64, keep_ms: u64) -> () fails { StoreError } {
         let now = std.sys.Clock.now()
-        settle<()>(db.with_mutex { mut m => mem_ack(mut m, b, from, count, state, keep_ms, emit, now) })?
+        if !db.with_mutex({ mut m => mem_ack(mut m, b, from, count, keep_ms, now) }) { fail StoreError.Conflict }
     }
     fn nack(b: Batch, why: str, delay_ms: u64) -> () fails { StoreError } {
         let now = std.sys.Clock.now()
         if !db.with_mutex({ mut m => mem_nack(mut m, b, why, delay_ms, now) }) { fail StoreError.Conflict }
     }
     fn revive(consumer: str, key: str) -> bool { db.with_mutex { mut m => mem_revive(mut m, pair(consumer, key)) } }
-    fn read(consumer: str, key: str) -> Option<Snapshot> { db.with_mutex { mut m => mem_read(m, consumer, key) } }
-    fn list(consumer: str, o: ListOptions) -> Vec<Snapshot> { db.with_mutex { mut m => mem_list(m, consumer, o) } }
     fn seen(consumer: str, stream: str, version: u64) -> bool { db.with_mutex { mut m => mem_seen(m, consumer, stream, version) } }
     fn schedule(kind: str, id: str, command: str, at_ms: u64, root: str) -> bool {
         let ready = ready_at(at_ms)
@@ -461,7 +368,7 @@ pub layer EventStore.Memory: EventStore needs { std.sys.Clock } {
         if !db.with_mutex({ mut m => mem_refill(mut m, kind, consumer, stream, upto, keys, change, now) }) { fail StoreError.Conflict }
     }
     fn open(kind: str, consumer: str) -> () { db.with_mutex { mut m => mem_open(mut m, kind, consumer) } }
-    fn wipe(consumer: str) -> () { db.with_mutex { mut m => mem_wipe(mut m, consumer) } }
+    fn close(consumer: str) -> () { db.with_mutex { mut m => mem_close(mut m, consumer) } }
     fn uninstall(consumer: str) -> () { db.with_mutex { mut m => mem_uninstall(mut m, consumer) } }
     fn replace(r: Replace) -> bool fails { StoreError } {
         let now = std.sys.Clock.now()

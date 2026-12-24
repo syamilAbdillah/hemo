@@ -15,6 +15,9 @@ priv fn seed() needs { hemo.EventStore } fails { hemo.StoreError } {
     let _ = send("c3", wd(30))
 }
 
+/// Hands what waits for the projection to it.
+priv fn project() needs { hemo.EventStore, SummaryTable } fails { hemo.StoreError } { while hemo.consume(SUMMARIES, O, { _k, d => summarize(d) })? {} }
+
 priv fn drain() needs { hemo.EventStore } fails { hemo.StoreError } { hemo.drain(Accounts {}, O)? }
 
 priv fn balance(id: str) -> State needs { hemo.EventStore } fails { hemo.StoreError } { hemo.state(ACCOUNT, id)?.state }
@@ -30,53 +33,64 @@ test "a retried command is decided once" {
         assert send("c2", dep(999)) is .Err(.CommandIdReused)
         assert send("c3", wd(101)) is .Err(.Rejected(.Insufficient { balance: 100 }))
         assert send("c4", wd(100)) is .Ok(r) && r.version() == 3
-        // Answers with the balance, the first one also when repeated.
-        assert hemo.call(ACCOUNT, "c5", dep(7)) is .Ok(x) && x.0 == 7
-        assert send("c6", dep(1)) is .Ok(_)
-        assert hemo.call(ACCOUNT, "c5", dep(7)) is .Ok(x) && x.0 == 7
     }
 }
 
-test "views catch up, across accounts too, and answer queries" {
-    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+test "a projection catches up, and can be waited for" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, SummaryTable.Memory } {
         seed()?
         let _ = send("b1", Command.Open { id: "b" })
         let .Ok(r) = send("b2", Command.Deposit { id: "b", amount: 5 }) else { assert false; return }
-        assert !hemo.caught_up(r, ["summaries"])?
-        assert !hemo.wait_for(r, ["summaries"], 100)?
-        drain()?
-        assert hemo.read_after(Summaries {}, "b", r, 100)? is .Some(x) && x.state.total_in == 5
-        assert hemo.read(Summaries {}, "a")? is .Some(x) && x.state == Summary { total_in: 100, total_out: 30, movements: 2 }
-        assert hemo.read(Totals {}, "all")? is .Some(x) && x.state == Summary { total_in: 105, total_out: 30, movements: 3 }
-        assert hemo.read(Summaries {}, "nobody")? is .None
-        let page: hemo.Page<Summary> = hemo.list(Summaries {}, hemo.ListOptions { limit: 1 })?
-        assert page.rows.len() == 1 && page.next == .Some("a")
-        assert hemo.ask_query(BusyQuery {}, Summaries {}, Busy { at_least: 2 })? == BusyAccounts { ids: ["a"], net: 70 }
-        // A watcher sees the state now, then the next change, then nothing more.
-        let .Some(now) = hemo.next_state(Summaries {}, "a", 0, 0)? else { assert false; return }
-        assert hemo.next_state(Summaries {}, "a", now.revision, 100)? is .None
-        let _ = send("c4", wd(1))
-        drain()?
-        assert hemo.next_state(Summaries {}, "a", now.revision, 100)? is .Some(x) && x.state.movements == 3
-        assert hemo.events(ACCOUNT, "a", 1)?.len() == 3 && hemo.next_events(ACCOUNT, "a", 4, 10, 100)?.len() == 0
+        assert !hemo.caught_up(r, [SUMMARIES])?
+        assert !hemo.wait_for(r, [SUMMARIES], 100)?
+        project()?
+        assert hemo.wait_for(r, [SUMMARIES], 100)?
+        assert SummaryTable.get("b")? == .Some(Summary { total_in: 5, total_out: 0, movements: 1 })
+        assert SummaryTable.get("a")? == .Some(Summary { total_in: 100, total_out: 30, movements: 2 })
+        assert SummaryTable.total()? == Summary { total_in: 105, total_out: 30, movements: 3 }
+        assert SummaryTable.get("nobody")? is .None
+        assert hemo.events(ACCOUNT, "a", 1)?.len() == 2 && hemo.next_events(ACCOUNT, "a", 3, 10, 100)?.len() == 0
     }
 }
 
-test "a view's own events feed another view" {
-    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+test "a projection counts an event once, however often it comes" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, SummaryTable.Memory } {
         seed()?
-        let _ = send("m1", dep(2500))
-        let _ = send("m2", dep(300))
-        let _ = send("m3", dep(200))
+        let want = Option<Summary>.Some(Summary { total_in: 100, total_out: 30, movements: 2 })
+        // A worker writes and dies before it can acknowledge.
+        let .Some(dead) = hemo.EventStore.claim(SUMMARIES, claiming())? else { assert false; return }
+        for d in dead.items { assert summarize(d) is .Ok(_) }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        project()?
+        assert SummaryTable.get("a")? == want
+        hemo.replay(Accounts {}, SUMMARIES)?
+        project()?
+        assert SummaryTable.get("a")? == want
+        // It was not dead after all.
+        for d in dead.items { assert summarize(d) is .Ok(_) }
+        assert SummaryTable.get("a")? == want
+        assert (try hemo.replay(Accounts {}, "transfers")) is .Err(.Invalid(_))
+    }
+}
+
+test "a projection follows when history changes" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, SummaryTable.Memory } {
+        seed()?
+        let _ = send("m1", dep(300))
+        project()?
+        // One event is still waiting when the past changes.
+        let _ = send("m2", dep(7))
         drain()?
-        assert hemo.read(Milestones {}, "a")? is .Some(x) && x.state == 3
-        // Two, not one per event: 2600 and 3100.
-        assert hemo.EventStore.history("milestones/a", 0, 100, 100)?.len() == 2
-        // Folding it again must not emit them again.
         assert hemo.rewrite(Accounts {}, "account", .All, NoSmallChange {})? == 1
+        project()?
+        assert SummaryTable.get("a")? == .Some(Summary { total_in: 107, total_out: 30, movements: 3 })
+        let _ = send("m3", dep(1))
+        project()?
+        assert SummaryTable.get("a")? == .Some(Summary { total_in: 108, total_out: 30, movements: 4 })
         drain()?
-        assert hemo.EventStore.history("milestones/a", 0, 100, 100)?.len() == 2
-        assert hemo.read(Inflow {}, "a")? is .Some(x) && x.state == 2800
+        assert hemo.erase(Accounts {}, "account", "a")? == 5
+        project()?
+        assert SummaryTable.total()? == NOTHING
     }
 }
 
@@ -98,8 +112,8 @@ test "a dead worker's events are delivered again, and its late ack is refused" {
         std.sys.Clock.Test.advance(std.time.seconds(1))
         let .Some(next) = hemo.EventStore.claim(AUDIT, claiming())? else { assert false; return }
         assert next.items == dead.items
-        assert (try hemo.EventStore.ack(dead, 0, 3, .None, 0, .None)) is .Err(.Conflict)
-        hemo.EventStore.ack(next, 0, 3, .None, 0, .None)?
+        assert (try hemo.EventStore.ack(dead, 0, 3, 0)) is .Err(.Conflict)
+        hemo.EventStore.ack(next, 0, 3, 0)?
         assert hemo.EventStore.claim(AUDIT, claiming())? is .None
     }
 }
@@ -189,27 +203,31 @@ test "a scheduled command is sent once, even if its worker dies after sending" {
 }
 
 priv fn mv(id: str, to: str, amount: u64) -> Result<hemo.Receipt, hemo.SendError<Rejection>> needs { hemo.EventStore } {
-    hemo.send_across(Moves {}, ACCOUNT, id, Move { from: "a", to: to.clone(), amount })
+    move_money(id, "a", to, amount)
 }
 
 test "a move is all or nothing, and decided once" {
-    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, SummaryTable.Memory } {
         seed()?
         let _ = send("b1", Command.Open { id: "b" })
         assert mv("m1", "b", 50) is .Ok(r) && r.recorded.len() == 2
         assert mv("m1", "b", 50) is .Ok(_)
+        assert mv("m1", "b", 51) is .Err(.CommandIdReused)
+        // Like any command id, it is only for the account it is sent to.
+        let back = move_money("m1", "b", "a", 50)
+        assert back is .Ok(_)
+        assert mv("m1b", "b", 50) is .Ok(_)
         assert mv("m2", "b", 21) is .Err(.Rejected(.Insufficient { balance: 20 }))
         assert mv("m3", "nobody", 1) is .Err(.Rejected(.NotOpen))
-        assert mv("m4", "a", 1) is .Err(.Invalid(_))
         assert balance("a")?.balance == 20
         assert balance("b")?.balance == 50
-        drain()?
-        assert hemo.read(Totals {}, "all")? is .Some(x) && x.state == Summary { total_in: 150, total_out: 80, movements: 4 }
+        project()?
+        assert SummaryTable.total()? == Summary { total_in: 250, total_out: 180, movements: 8 }
     }
 }
 
-test "imported history fills views and wakes no policy" {
-    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+test "imported history reaches projections, and no policy or other tap" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory, SummaryTable.Memory } {
         let _ = hemo.install(Accounts {})?
         let old: Vec<(u64, Event)> = [(5, Event.Opened { id: "z" }), (6, Event.Deposited { amount: 9 }), (7, Event.Sent { from: "z", to: "y", amount: 4 })]
         assert hemo.import_history(ACCOUNT, "z", "i1", 0, old) is .Ok(r) && r.version() == 3
@@ -220,7 +238,9 @@ test "imported history fills views and wakes no policy" {
         drain()?
         assert balance("z")?.balance == 5
         assert hemo.events(ACCOUNT, "z")?[1].meta.at_ms == 6
-        assert hemo.read(Summaries {}, "z")? is .Some(x) && x.state.movements == 2
+        assert hemo.EventStore.claim(AUDIT, claiming())? is .None
+        project()?
+        assert SummaryTable.get("z")? is .Some(s) && s.movements == 2
     }
 }
 
@@ -250,7 +270,9 @@ test "history does not change under a policy that is still busy with it" {
         drain()?
         assert hemo.events(ACCOUNT, "a", 3)?[0].event == Event.Sent { from: "a", to: "c", amount: 50 }
         assert hemo.state(ACCOUNT, "c")?.version == 0
-        while hemo.consume(AUDIT, O, { _k, _d => .Ok(()) })? {}
+        // Nor under a tap.
+        assert !hemo.compact(ACCOUNT, Balances {}, "a", 2, { _old => .Ok(()) })?
+        for tap in [AUDIT, SUMMARIES] { while hemo.consume(tap, O, { _k, _d => .Ok(()) })? {} }
         assert hemo.compact(ACCOUNT, Balances {}, "a", 2, { _old => .Ok(()) })?
         assert balance("a")? == State { status: .Open, funded: true, balance: 20 }
     }

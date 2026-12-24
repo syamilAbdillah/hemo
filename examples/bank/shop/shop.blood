@@ -14,6 +14,8 @@ pub enum Command {
     Place { id: str, account: str, amount: u64 }
     MarkPaid { id: str }
     Cancel { id: str }
+    /// For an order whose money is taken in the same commit, see `buy_now`.
+    Buy { id: str, account: str, amount: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -21,6 +23,8 @@ pub enum Event {
     Placed { id: str, account: str, amount: u64 }
     Paid
     Cancelled
+    /// Placed and paid at once. `Payment` has nothing to do for it.
+    Bought { id: str, account: str, amount: u64 }
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -37,13 +41,14 @@ impl hemo.Aggregate<State, Command, Event, Rejection> for Order {
     fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
         match c {
             .Place { id, account, amount } => if s.status is .New { .Ok([Event.Placed { id: id.clone(), account: account.clone(), amount }]) } else { .Err(.AlreadyPlaced) },
+            .Buy { id, account, amount } => if s.status is .New { .Ok([Event.Bought { id: id.clone(), account: account.clone(), amount }]) } else { .Err(.AlreadyPlaced) },
             _ if !(s.status is .Placed) => .Err(.NotPlaced),
             .MarkPaid(_) => .Ok([Event.Paid]),
             .Cancel(_) => .Ok([Event.Cancelled]),
         }
     }
     fn evolve(_a: Self, _s: State, e: Event, _m: hemo.Meta) -> State {
-        State { status: match e { .Placed { .. } => .Placed, .Paid => .Paid, .Cancelled => .Cancelled } }
+        State { status: match e { .Placed { .. } => .Placed, .Paid | .Bought { .. } => .Paid, .Cancelled => .Cancelled } }
     }
 }
 
@@ -77,9 +82,7 @@ pub struct Bank {}
 
 impl hemo.Model for Bank {
     fn parts(_m: Self, mut p: hemo.Parts) {
-        p.replying(account.ACCOUNT)
-        p.feed(account.Inflow {})
-        p.query(account.BusyQuery {}, account.Summaries {})
+        p.aggregate(account.ACCOUNT)
         p.aggregate(ORDER)
         p.aggregate(hemo.saga(TRIP))
     }
@@ -87,12 +90,15 @@ impl hemo.Model for Bank {
 
 /// Pays and places an order in one commit, or neither.
 pub fn buy_now(command_id: str, order: str, from: str, amount: u64) -> Result<hemo.Receipt, hemo.SendError<str>> needs { hemo.EventStore } {
-    hemo.transact<str>("buy-now", command_id, "$order $from $amount", hemo.SendOptions {}) { mut tx =>
-        let s = tx.state(account.ACCOUNT, from)?
-        if s.balance < amount { return .Err(hemo.reject<str>("Insufficient")) }
-        tx.send(account.ACCOUNT, account.Command.Withdraw { id: from.clone(), amount })?
-        tx.record(ORDER, order, [Event.Placed { id: order.clone(), account: from.clone(), amount }, Event.Paid])
+    hemo.transact<str>("buy-now", "$order/$command_id", std.json.encode<Vec<str>>([order.clone(), from.clone(), "$amount"]), hemo.SendOptions {}) { mut tx =>
+        refused_by("account", tx.send(account.ACCOUNT, account.Command.Withdraw { id: from.clone(), amount }))?
+        refused_by("order", tx.send(ORDER, Command.Buy { id: order.clone(), account: from.clone(), amount }))
     }
+}
+
+/// The two reject with types of their own, so `buy_now` tells them apart in words.
+priv fn refused_by(who: str, move r: Result<(), hemo.Stop>) -> Result<(), hemo.Stop> {
+    match move r { .Err(.Rejected(json)) => .Err(hemo.reject<str>("$who: $json")), other => move other }
 }
 
 /// Books a trip for two: each pays a share, then someone must confirm in time, or both get it back.

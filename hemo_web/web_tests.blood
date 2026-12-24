@@ -3,28 +3,17 @@ namespace hemo_web
 priv struct Anyone {}
 
 impl Access for Anyone {
-    fn may_read(_a: Self, _who: Who, _view: str, _key: Option<str>) -> bool { true }
     fn may_read_events(_a: Self, _who: Who, _kind: str, _id: str) -> bool { true }
 }
 
-priv fn watch(view: str, key: str, at: u64, until_ms: u64) -> Watch { Watch { view: view.clone(), key: key.clone(), at, caught_up: false, until_ms, next_ns: 0, ping_ns: 0 } }
+priv fn watch(stream: str, at: u64, until_ms: u64) -> Watch { Watch { stream: stream.clone(), at, caught_up: false, until_ms, next_ns: 0, ping_ns: 0 } }
 
 @derive(Copy)
 priv struct Chat {}
 
-@derive(Copy)
-priv struct Lengths {}
-
-impl hemo.View<u64, str> for Lengths {
-    fn name(_v: Self) -> str { "lengths" }
-    fn initial(_v: Self) -> u64 { 0 }
-    fn keys(_v: Self, _e: str, m: hemo.Meta) -> Vec<str> { [m.id()] }
-    fn evolve(_v: Self, s: u64, e: str, _m: hemo.Meta) -> u64 { s + e.len() }
-}
-
 impl hemo.Logs<str> for Chat {
     fn name(_l: Self) -> str { "chat" }
-    fn wire(_l: Self, mut w: hemo.Wire<hemo.Append<str>, str>) { w.view(Lengths {}) }
+    fn wire(_l: Self, mut w: hemo.Wire<hemo.Append<str>, str>) { w.tap("readers", .Beginning) }
 }
 
 const CHAT: hemo.Of<hemo.Log<Chat>, hemo.LogState, hemo.Append<str>, str, hemo.NoRejection> = hemo.Of<hemo.Log<Chat>, hemo.LogState, hemo.Append<str>, str, hemo.NoRejection> { it: hemo.Log<Chat> { it: Chat {} } }
@@ -46,10 +35,9 @@ test "watching gives what is new, once, and starts after what the client has" {
         let _ = hemo.install(Chats {})?
         let _ = hemo.send(CHAT, "1", hemo.Append { id: "a", items: ["hi"] })
         let _ = hemo.send(CHAT, "2", hemo.Append { id: "a", items: ["all"] })
-        hemo.drain(Chats {})?
         let forever = std.i64.MAX.to_u64()
 
-        let w = watch("", "chat/a", 0, forever)
+        let w = watch("chat/a", 0, forever)
         let (all, step) = look(mut w)
         assert step == .More && all.contains("id: 1\n") && all.contains("id: 2\n") && all.contains("event: caught_up\ndata: 2")
         assert look(mut w) == ("", http.PullStep.Wait)
@@ -62,20 +50,26 @@ test "watching gives what is new, once, and starts after what the client has" {
         std.sys.Clock.Test.advance(std.time.seconds(20))
         assert look(mut w).0 == ": ping\n\n"
 
-        let later = watch("", "chat/a", 2, forever)
+        let later = watch("chat/a", 2, forever)
         let (rest, _) = look(mut later)
         assert !rest.contains("id: 2\n") && rest.contains("id: 3\n")
 
-        let v = watch("lengths", "a", 0, forever)
-        let (first, _) = look(mut v)
-        assert first.contains("event: state") && first.contains("\"state\":\"5\"")
-        hemo.drain(Chats {})?
-        std.sys.Clock.Test.advance(std.time.seconds(1))
-        assert look(mut v).0.contains("\"state\":\"8\"")
         // The session ends while someone is watching.
-        let brief = watch("lengths", "a", 0, std.sys.Clock.wall().ns.to_u64() / 1_000_000 + 500)
+        let brief = watch("chat/a", 0, std.sys.Clock.wall().ns.to_u64() / 1_000_000 + 500)
         assert look(mut brief).1 == .More
         std.sys.Clock.Test.advance(std.time.seconds(1))
         assert look(mut brief).1 == .Done
+    }
+}
+
+test "a route of the program's own knows whether a tap has seen a command" {
+    provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
+        let _ = hemo.install(Chats {})?
+        let .Ok(r) = hemo.send(CHAT, "1", hemo.Append { id: "a:b", items: ["hi"] }) else { assert false; return }
+        let mark = Sent { stream: "chat/a:b", version: r.version() }.mark()
+        assert caught_up("readers", mark) is .Some(.Ok(false))
+        while hemo.consume("readers", hemo.WorkOptions {}, { _k, _d => .Ok(()) })? {}
+        assert caught_up("readers", mark) is .Some(.Ok(true))
+        for bad in ["", "chat/a", "chat/a:", "chat/a:x"] { assert caught_up("readers", bad) is .None }
     }
 }

@@ -2,7 +2,7 @@
 ///
 /// Every subject, such as a customer, has a key of its own, kept in the store and itself encrypted
 /// with the program's master key. `shred` destroys the subject's key: from then on nothing sealed for
-/// it can be read, in events, views, archives or backups taken without the `vault` table.
+/// it can be read, in events, projections, archives or backups taken without the `vault` table.
 ///
 /// Seal before sending the command. `decide` and `evolve` only ever see the sealed text, and nothing
 /// can be decided from what is inside.
