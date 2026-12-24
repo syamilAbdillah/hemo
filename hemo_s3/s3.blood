@@ -1,0 +1,150 @@
+/// An `Archive` in an S3 bucket.
+///
+/// Turn versioning off in the bucket, and any lock on objects: otherwise it keeps what `erase` removed.
+/// The bucket needs no rule that expires objects; Hemo removes those it no longer uses.
+namespace hemo_s3
+
+pub struct Bucket {
+    /// Where the bucket is, such as `https://my-bucket.s3.eu-west-1.amazonaws.com` or
+    /// `http://127.0.0.1:9000/my-bucket`. No slash at the end. Empty: no archive, so all events stay in
+    /// the database.
+    pub url: str
+    /// Such as `eu-west-1`.
+    pub zone: str
+    pub key_id: str
+    pub secret: str
+    /// With temporary credentials.
+    pub token: str = ""
+    /// Goes before every name, so that a bucket can have other things in it. Different for every
+    /// space, as stores must not share objects.
+    pub prefix: str = "hemo/"
+}
+
+priv const TRIES: u64 = 5
+
+/// `Bucket.url` in two: the host with its port, and the path.
+priv fn parts(b: Bucket) -> Option<(str, str)> {
+    let start = (b.url.find("://") ?? return .None) + 3
+    let rest = b.url[start..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    .Some((rest[0..slash].clone(), rest[slash..].clone()))
+}
+
+/// Only what needs no escapes, so that nobody can escape it in another way than the signature.
+priv fn is_plain(s: str) -> bool {
+    for c in std.bytes.of_str(s) {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+/// Such as `20130524T000000Z`.
+priv fn stamp(ms: u64) -> str {
+    let secs = ms / 1000
+    // Days to a date, with years that begin in March (Hinnant, "chrono-compatible date algorithms").
+    let z = secs / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "$year${two(month)}${two(day)}T${two(secs / 3600 % 24)}${two(secs / 60 % 60)}${two(secs % 60)}Z"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn hex_sha(d: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(d)) }
+
+/// The `Authorization` header, by AWS Signature Version 4. `headers` are sorted, with small letters.
+priv fn authorization(b: Bucket, method: str, path: str, headers: Vec<(str, str)>, body_sha: str, at: str) -> str {
+    let lines = ""
+    let names: Vec<str> = []
+    for h in headers { lines.push("${h.0}:${h.1}\n"); names.push(h.0.clone()) }
+    let signed = std.text.join(names, ";")
+    let day = at[0..8].clone()
+    let scope = "$day/${b.zone}/s3/aws4_request"
+    let request = "$method\n$path\n\n$lines\n$signed\n$body_sha"
+    let text = "AWS4-HMAC-SHA256\n$at\n$scope\n${hex_sha(std.bytes.of_str(request))}"
+    let key = std.bytes.of_str("AWS4${b.secret}")
+    for step in [day, b.zone.clone(), "s3", "aws4_request", text] { key = std.crypto.hmac_sha256(key, std.bytes.of_str(step)).to_vec() }
+    "AWS4-HMAC-SHA256 Credential=${b.key_id}/$scope,SignedHeaders=$signed,Signature=${std.enc.hex_str(key)}"
+}
+
+priv fn request(b: Bucket, method: http.Method, name: str, range: str, body: [u8]) -> http.ClientRequest needs { std.sys.Clock } fails { hemo.StoreError } {
+    let (host, base) = parts(b) ?? fail hemo.StoreError.Invalid("not the address of a bucket: ${b.url}")
+    let path = "$base/${b.prefix}$name"
+    let at = stamp(std.sys.Clock.wall().ns.to_u64() / 1_000_000)
+    let sha = hex_sha(body)
+    let headers: Vec<(str, str)> = [("host", move host)]
+    if range != "" { headers.push(("range", range.clone())) }
+    headers.push(("x-amz-content-sha256", sha.clone()))
+    headers.push(("x-amz-date", at.clone()))
+    if b.token != "" { headers.push(("x-amz-security-token", b.token.clone())) }
+    let verb = match method { .Put => "PUT", .Delete => "DELETE", _ => "GET" }
+    let auth = authorization(b, verb, path, headers, sha, at)
+    let req = http.ClientRequest.new(method, "${b.url}/${b.prefix}$name")
+    // The client itself sends the host.
+    for h in headers { if h.0 != "host" { req = (move req).with_header(h.0, h.1) ?? fail unfit() } }
+    req = (move req).with_header("authorization", auth) ?? fail unfit()
+    if method is .Put { req = (move req).with_bytes_body(body.to_vec()) }
+    req.with_max_response_bytes(256 * 1024 * 1024)
+}
+
+priv fn unfit() -> hemo.StoreError { .Invalid("the credentials have characters a header cannot have") }
+
+/// Sends it until there is an answer that sending it again would not change.
+priv fn call(b: Bucket, method: http.Method, name: str, range: str, body: [u8]) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { hemo.StoreError } {
+    let why = ""
+    for i in 0..TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis((100u64 << i).to_i64())) }
+        // Signed anew each time, as a signature is only good for some minutes.
+        match move (try http.Client.execute(request(b, method, name, range, body)?)) {
+            .Ok(r) => if r.status < 500 && r.status != 429 && r.status != 408 { return r } else { why = "status ${r.status}" }
+            .Err(e) => why = std.text.show(e)
+        }
+    }
+    fail hemo.StoreError.Backend("the archive does not answer: $why")
+}
+
+/// What the service says, without the whole document.
+priv fn refused(r: http.ClientResponse, name: str) -> hemo.StoreError {
+    let text = std.text.from_utf8_lossy(r.body)
+    let code = ""
+    let from = text.find("<Code>") ?? text.len()
+    let to = text.find("</Code>") ?? 0
+    if to > from { code = text[from + 6..to].clone() }
+    .Backend("the archive refused $name: status ${r.status} $code")
+}
+
+priv fn checked(b: Bucket) -> Bucket fails { hemo.StoreError } {
+    if b.url == "" { return b.clone() }
+    let (host, path) = parts(b) ?? ("", "")
+    if host == "" || path.ends_with("/") || !is_plain(path) || !is_plain(b.prefix) { fail hemo.StoreError.Invalid("not the address of a bucket, or a prefix with special characters: ${b.url} ${b.prefix}") }
+    b.clone()
+}
+
+/// Provide it with `http.DnsLookup` and `http.ClientFetch`.
+pub layer Archive(bucket: Bucket): hemo.Archive needs { http.Client, std.sys.Clock } fails { hemo.StoreError } {
+    let b: Bucket = checked(bucket)?
+    fn is_on() -> bool { b.url != "" }
+    fn put(name: str, bytes: [u8]) -> () fails { hemo.StoreError } {
+        let r = call(b, .Put, name, "", bytes)?
+        if !r.is_ok() { fail refused(r, name) }
+    }
+    fn get(name: str, from: u64, len: u64) -> Option<Vec<u8>> fails { hemo.StoreError } {
+        let r = call(b, .Get, name, if len == 0 { "" } else { "bytes=$from-${from + len - 1}" }, [])?
+        if r.status == 404 && !std.text.from_utf8_lossy(r.body).contains("NoSuchBucket") { return .None }
+        if !r.is_ok() { fail refused(r, name) }
+        // Some servers send everything.
+        if len > 0 && r.status == 200 && r.body.len() >= from + len { return .Some(r.body.view_of()[from..from + len].to_vec()) }
+        if len > 0 && r.body.len() != len { fail hemo.StoreError.Backend("the archive sent ${r.body.len()} bytes of $name instead of $len") }
+        .Some(r.body.clone())
+    }
+    fn remove(name: str) -> () fails { hemo.StoreError } {
+        let r = call(b, .Delete, name, "", [])?
+        if !r.is_ok() && r.status != 404 { fail refused(r, name) }
+    }
+}

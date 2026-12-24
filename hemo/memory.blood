@@ -23,6 +23,10 @@ priv struct Memory {
     next_id: u64
 }
 
+priv fn settle<T>(move r: Result<T, StoreError>) -> T fails { StoreError } {
+    match move r { .Ok(v) => v, .Err(e) => fail e }
+}
+
 const MS: u64 = 1_000_000
 
 /// Joins two names so that no other pair gives the same text.
@@ -80,7 +84,7 @@ priv fn mem_installed(m: Memory, kind: str, consumer: str) -> bool {
 
 priv fn mem_queue(mut m: Memory, consumer: str, key: str, x: Entry, change: Change, now: u64) {
     let id = mem_id(mut m)
-    m.queue.push(Queued { consumer: consumer.clone(), key: key.clone(), item: Delivery { id, change, meta: x.meta.clone(), event: x.event.clone() }, since_ns: now })
+    m.queue.push(Queued { consumer: consumer.clone(), key: key.clone(), item: Delivery { id: "$id", change, meta: x.meta.clone(), event: x.event.clone() }, since_ns: now })
     let slot = pair(consumer, key)
     if !m.slots.contains(slot) { m.slots.insert(move slot, Slot { lease: 0, attempts: 0, claims: 10, ready_ns: 0, error: .None }) }
 }
@@ -116,7 +120,7 @@ priv fn mem_ack(mut m: Memory, b: Batch, from: u64, count: u64, keep_ms: u64, no
     if old.lease != b.lease { return false }
     m.slots.insert(move slot, Slot { attempts: 0, ready_ns: now + keep_ms * MS, error: .None, ..old })
     for i in from..from + count {
-        let id = b.items[i].id
+        let id = b.items[i].id.clone()
         m.queue.retain { q => q.item.id != id }
     }
     true
@@ -246,7 +250,7 @@ priv fn mem_replace(mut m: Memory, r: Replace, now: u64) -> Result<bool, StoreEr
     m.events.insert(r.stream.clone(), move all)
     m.instances.insert(r.stream.clone(), Instance { version: r.expected + 1, state_version: r.state_version, state: .Some(r.state.clone()) })
     m.queue.retain { q => !(q.item.meta.stream == r.stream && r.remove.contains(q.item.meta.seq)) }
-    // What still waits is read from history in Postgres, so it must show the new text here too.
+    // What still waits is read from history in FoundationDB, so it must show the new text here too.
     for q in mut m.queue { if q.item.meta.stream == r.stream { for p in r.put { if p.meta.seq == q.item.meta.seq { q.item.event = p.event.clone() } } } }
     for x in r.notify {
         let gone = Entry { meta: Meta { stream: r.stream.clone(), seq: x.0, at_ms: 0, command_id: "", actor: "", root: "" }, event: "" }
@@ -388,6 +392,7 @@ pub layer EventStore.Memory: EventStore needs { std.sys.Clock } {
         db.with_mutex { mut m => mem_status(m, now) }
     }
     fn prune(_days: u64) -> u64 { 0 }
+    fn offload(_days: u64) -> u64 { 0 }
     fn wait(_max_ms: u64) -> () {}
     fn started() -> u64 { 0 }
     fn note(_n: Note) -> () {}

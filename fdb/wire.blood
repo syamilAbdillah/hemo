@@ -1,0 +1,266 @@
+/// FoundationDB's message format: tables whose fields are found through a vtable, close to
+/// FlatBuffers but not the same.
+///
+/// A message is `[root offset u32][file identifier u32][vtables][objects]`. Fields are numbered
+/// slots; a union (and so every `Optional`) takes two, its tag and its value.
+namespace fdb
+
+@derive(Copy, Eq, Show)
+priv struct Uid { a: u64, b: u64 }
+
+/// A value to write.
+priv enum Node {
+    /// A slot left out: the reader keeps its default.
+    Skip
+    U8(u8)
+    U16(u16)
+    U32(u32)
+    U64(u64)
+    Id(Uid)
+    Blob(Vec<u8>)
+    Table(Vec<Node>)
+    List(Vec<Node>)
+    /// An empty union; two slots.
+    Nothing
+    /// Alternative `tag - 1` of a union; two slots.
+    Choice { tag: u8, value: Node }
+}
+
+priv fn signed(x: i64) -> Node { .U64(x.cast_unsigned()) }
+priv fn signed32(x: i32) -> Node { .U32(x.to_u32()) }
+priv fn flag(x: bool) -> Node { .U8(if x { 1 } else { 0 }) }
+priv fn blob(d: [u8]) -> Node { .Blob(d.to_vec()) }
+
+priv struct Vtable { from: u64, len: u64 }
+
+priv struct Encoder {
+    body: std.bytes.Bytes
+    vtables: std.bytes.Bytes
+    known: Vec<Vtable>
+    /// Where each table is in `body`, and its vtable in `vtables`.
+    tables: Vec<(u64, u64)>
+}
+
+priv fn node_size(n: Node) -> u64 {
+    match n { .Skip | .Nothing | .Choice { .. } => 0, .U8(_) => 1, .U16(_) => 2, .U64(_) => 8, .Id(_) => 16, .U32(_) | .Blob(_) | .Table(_) | .List(_) => 4 }
+}
+
+priv fn pad_to(mut b: std.bytes.Bytes, align: u64, rest: u64) { while b.len() % align != rest { b.push_byte(0) } }
+
+priv fn put_table(mut e: Encoder, fields: Vec<Node>) -> u64 {
+    // Offsets of each slot in the table. Tables start 4 bytes past a multiple of 8, so the wide fields,
+    // which come first, are aligned.
+    let slots: Vec<u16> = []
+    for f in fields { slots.push(0); if f is .Nothing | .Choice { .. } { slots.push(0) } }
+    let size: u64 = 4
+    for width in [16u64, 8, 4, 2, 1] {
+        let s: u64 = 0
+        for f in fields {
+            if f is .Nothing | .Choice { .. } {
+                if width == 1 { slots[s] = size.to_u16(); size += 1 }
+                if width == 4 { slots[s + 1] = size.to_u16(); size += 4 }
+                s += 2
+                continue
+            }
+            if node_size(f) == width { slots[s] = size.to_u16(); size += width }
+            s += 1
+        }
+    }
+    pad_to(mut e.body, 8, 4)
+    let at = e.body.len()
+    e.tables.push((at, put_vtable(mut e, slots, size)))
+    e.body.resize(at + size, 0)
+    let s: u64 = 0
+    for f in fields {
+        let field = at + slots[s].to_u64()
+        s += 1
+        match f {
+            .Skip => {}
+            .Nothing => { s += 1 }
+            .U8(x) => e.body.set(field, x)
+            .U16(x) => { e.body.set(field, (x & 255).to_u8()); e.body.set(field + 1, (x >> 8).to_u8()) }
+            .U32(x) => e.body.put_u32_le(field, x)
+            .U64(x) => e.body.put_u64_le(field, x)
+            .Id(x) => { e.body.put_u64_le(field, x.a); e.body.put_u64_le(field + 8, x.b) }
+            .Blob(_) | .Table(_) | .List(_) => put_child(mut e, field, f)
+            .Choice { tag, value } => {
+                e.body.set(field, tag)
+                put_child(mut e, at + slots[s].to_u64(), value)
+                s += 1
+            }
+        }
+    }
+    at
+}
+
+priv fn put_vtable(mut e: Encoder, slots: Vec<u16>, size: u64) -> u64 {
+    let v = std.bytes.Bytes.with_capacity(4 + 2 * slots.len())
+    v.push_u16_le((4 + 2 * slots.len()).to_u16())
+    v.push_u16_le(size.to_u16())
+    for s in slots { v.push_u16_le(s) }
+    for k in e.known { if e.vtables.view_of()[k.from..k.from + k.len] == v.view_of() { return k.from } }
+    let from = e.vtables.len()
+    e.vtables.push_bytes(v)
+    e.known.push(Vtable { from, len: v.len() })
+    from
+}
+
+/// Writes `n` after everything else and points `field` at it.
+priv fn put_child(mut e: Encoder, field: u64, n: Node) {
+    let at = put_object(mut e, n)
+    e.body.put_u32_le(field, (at - field).to_u32())
+}
+
+priv fn put_object(mut e: Encoder, n: Node) -> u64 {
+    if n is .Table(fields) { return put_table(mut e, fields) }
+    pad_to(mut e.body, 4, 0)
+    let at = e.body.len()
+    match n {
+        .Blob(d) => { e.body.push_u32_le(d.len().to_u32()); e.body.push_bytes(d) }
+        .List(items) => {
+            e.body.push_u32_le(items.len().to_u32())
+            e.body.resize(at + 4 + 4 * items.len(), 0)
+            for i in 0..items.len() { put_child(mut e, at + 4 + 4 * i, items[i]) }
+        }
+        .U8(x) => e.body.push_byte(x)
+        .U16(x) => e.body.push_u16_le(x)
+        .U32(x) => e.body.push_u32_le(x)
+        .U64(x) => e.body.push_u64_le(x)
+        .Id(x) => { e.body.push_u64_le(x.a); e.body.push_u64_le(x.b) }
+        .Skip | .Nothing | .Table(_) | .Choice { .. } => {}
+    }
+    at
+}
+
+/// The message with `value` as its only root field.
+priv fn encode(file_id: u32, move value: Node) -> std.bytes.Bytes {
+    let e = Encoder { body: std.bytes.Bytes.new(), vtables: std.bytes.Bytes.new(), known: [], tables: [] }
+    let root = put_table(mut e, [move value])
+    pad_to(mut e.body, 8, 0)
+    pad_to(mut e.vtables, 8, 0)
+    let shift = 8 + e.vtables.len()
+    for t in e.tables { e.body.put_u32_le(t.0, (shift + t.0 - 8 - t.1).to_u32()) }
+    let out = std.bytes.Bytes.with_capacity(shift + e.body.len())
+    out.push_u32_le((shift + root).to_u32())
+    out.push_u32_le(file_id)
+    out.push_bytes(e.vtables)
+    out.push_bytes(e.body)
+    out
+}
+
+/// A table inside a message, which is passed along to read from it.
+@derive(Copy)
+struct Table { at: u64, vtable: u64, slots: u64, size: u64 }
+
+/// Objects one after another; `at` is the first.
+@derive(Copy)
+struct List { at: u64, len: u64 }
+
+@derive(Copy, Eq, Show)
+priv struct Malformed { at: u64 }
+
+priv fn within(d: [u8], at: u64, len: u64) fails { Malformed } {
+    if at > d.len() || len > d.len() - at { fail Malformed { at } }
+}
+
+priv fn u16_at(d: [u8], at: u64) -> u64 fails { Malformed } {
+    within(d, at, 2)?
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+priv fn u32_at(d: [u8], at: u64) -> u64 fails { Malformed } {
+    within(d, at, 4)?
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+/// Where the offset at `at` points.
+priv fn follow(d: [u8], at: u64) -> u64 fails { Malformed } {
+    let to = at + u32_at(d, at)?
+    if to < 8 { fail Malformed { at } }
+    to
+}
+
+priv fn table_at(d: [u8], at: u64) -> Table fails { Malformed } {
+    let to = follow(d, at)?
+    // Signed: the vtable can also come after the table.
+    let back = u32_at(d, to)?.to_u32().cast_signed().to_i64()
+    let vtable = to.to_i64() - back
+    if vtable < 8 { fail Malformed { at: to } }
+    let v = vtable.to_u64()
+    let len = u16_at(d, v)?
+    let size = u16_at(d, v + 2)?
+    if len < 4 || len % 2 != 0 || size < 4 { fail Malformed { at: v } }
+    within(d, v, len)?
+    within(d, to, size)?
+    Table { at: to, vtable: v, slots: (len - 4) / 2, size }
+}
+
+priv fn root(d: [u8]) -> Table fails { Malformed } { table_at(d, 0)? }
+
+/// Where a slot's field is, or `None` when the sender left it out.
+fn Table.field(t: Table, d: [u8], slot: u64, width: u64) -> Option<u64> fails { Malformed } {
+    if slot >= t.slots { return .None }
+    let off = u16_at(d, t.vtable + 4 + 2 * slot)?
+    if off == 0 { return .None }
+    if off < 4 || off + width > t.size { fail Malformed { at: t.vtable } }
+    .Some(t.at + off)
+}
+
+fn Table.u8(t: Table, d: [u8], slot: u64) -> u8 fails { Malformed } { if t.field(d, slot, 1)? is .Some(at) { d[at] } else { 0 } }
+
+fn Table.bool(t: Table, d: [u8], slot: u64) -> bool fails { Malformed } { t.u8(d, slot)? != 0 }
+
+fn Table.u16(t: Table, d: [u8], slot: u64) -> u64 fails { Malformed } { if t.field(d, slot, 2)? is .Some(at) { u16_at(d, at)? } else { 0 } }
+
+fn Table.i64(t: Table, d: [u8], slot: u64) -> i64 fails { Malformed } {
+    if t.field(d, slot, 8)? is .Some(at) { std.bytes.load_u64_le(d, at).cast_signed() } else { 0 }
+}
+
+fn Table.id(t: Table, d: [u8], slot: u64) -> Uid fails { Malformed } {
+    if t.field(d, slot, 16)? is .Some(at) { Uid { a: std.bytes.load_u64_le(d, at), b: std.bytes.load_u64_le(d, at + 8) } } else { Uid { a: 0, b: 0 } }
+}
+
+fn Table.table(t: Table, d: [u8], slot: u64) -> Table fails { Malformed } {
+    let .Some(at) = t.field(d, slot, 4)? else { fail Malformed { at: t.at } }
+    table_at(d, at)?
+}
+
+priv fn blob_at(d: [u8], at: u64) -> [u8] from { d } fails { Malformed } {
+    let to = follow(d, at)?
+    let len = u32_at(d, to)?
+    within(d, to + 4, len)?
+    d[to + 4..to + 4 + len]
+}
+
+fn Table.blob(t: Table, d: [u8], slot: u64) -> [u8] from { d } fails { Malformed } {
+    if t.field(d, slot, 4)? is .Some(at) { blob_at(d, at)? } else { d[0..0] }
+}
+
+/// The tag of a union and where the offset to its value is; `None` when it is empty.
+fn Table.choice(t: Table, d: [u8], slot: u64) -> Option<(u8, u64)> fails { Malformed } {
+    let tag = t.u8(d, slot)?
+    if tag == 0 { return .None }
+    let .Some(at) = t.field(d, slot + 1, 4)? else { fail Malformed { at: t.at } }
+    .Some((tag, at))
+}
+
+fn Table.list(t: Table, d: [u8], slot: u64) -> List fails { Malformed } {
+    let .Some(at) = t.field(d, slot, 4)? else { return List { at: 0, len: 0 } }
+    let to = follow(d, at)?
+    let len = u32_at(d, to)?
+    within(d, to + 4, 4 * len)?
+    List { at: to + 4, len }
+}
+
+fn List.table(l: List, d: [u8], i: u64) -> Table fails { Malformed } { table_at(d, l.at + 4 * i)? }
+
+/// What a reply holds: the value, or the error code the server answered with.
+priv enum Answer { Value(Table), Failed(u64) }
+
+/// Reads a reply. `file_id` is the plain message's.
+priv fn answer(d: [u8], file_id: u32) -> Answer fails { Malformed } {
+    if u32_at(d, 4)? != (0x02000000 | file_id).to_u64() { fail Malformed { at: 4 } }
+    let .Some(c) = root(d)?.choice(d, 0)? else { fail Malformed { at: 0 } }
+    let t = table_at(d, c.1)?
+    if c.0 == 1 { .Failed(t.u16(d, 0)?) } else { .Value(t) }
+}

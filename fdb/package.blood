@@ -1,0 +1,7 @@
+/// A FoundationDB client that speaks the cluster's own protocol, with no C library.
+Package {
+    name: "fdb"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random]
+    test_caps: [.Env, .Fs, .Process, .Stdio, .Scheduler]
+}

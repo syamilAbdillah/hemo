@@ -1,0 +1,112 @@
+/// The event store on FoundationDB, with old events in an `Archive`.
+namespace hemo
+
+pub struct FoundationConfig {
+    /// What is in `fdb.cluster`, such as `docker:docker@127.0.0.1:4500`.
+    pub cluster: str
+    /// Stores with different names can share a cluster.
+    pub space: str = "hemo"
+    /// How long an operation keeps trying.
+    pub timeout_ms: u64 = 10_000
+}
+
+priv const LAYOUT_NOW: u64 = 1
+
+priv fn f_check(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let k = at(sp, LAYOUT, [])
+    match t.get(mut d, k)? {
+        .Some(v) => if fdb.counter(.Some(v)).to_u64() > LAYOUT_NOW { return .Err(.Invalid("the data was written by a newer version of hemo")) }
+        .None => t.set(k, le(LAYOUT_NOW))
+    }
+    .Ok(())
+}
+
+priv fn space_of(c: FoundationConfig) -> Space fails { StoreError } {
+    let name = c.space.clone()
+    if name == "" || name.contains("\0") { fail StoreError.Invalid("not a name for a space: '$name'") }
+    Space { prefix: at(Space { prefix: [] }, 'H', [name.clone()]) }
+}
+
+priv fn connect(c: FoundationConfig) -> Shared<Mutex<fdb.Database>> needs { fdb.Io } fails { StoreError } {
+    let d = fdb.open(c.cluster, fdb.Options { timeout_ms: c.timeout_ms }) catch { e => fail trouble(e) }
+    Shared.new_mutex<fdb.Database>(move d)
+}
+
+priv fn disconnect(move db: Shared<Mutex<fdb.Database>>) needs { fdb.Io } {
+    Shared.release_mutex_with(move db) { move d => fdb.Database.close(move d) }
+}
+
+/// Also finishes what a process that died has left.
+priv fn ready(c: FoundationConfig, sp: Space) -> fdb.Pool needs { fdb.Io, Archive } fails { StoreError } {
+    let db = fdb.open_pool(c.cluster, fdb.Options { timeout_ms: c.timeout_ms }) catch { e => fail trouble(e) }
+    match move (try { tx<()>(db) { mut d, mut t => try f_check(mut d, mut t, sp) }?; finish_jobs(db, sp, .None)? }) {
+        .Ok(_) => db
+        .Err(e) => { db.close(); fail e }
+    }
+}
+
+/// As many connections as there are operations at the same time, and one to wait with.
+///
+/// Leases and timers go by the clocks of the machines, so these must agree.
+pub layer EventStore.Foundation(config: FoundationConfig): EventStore needs { fdb.Io, Archive } fails { StoreError } {
+    let sp: Space = space_of(config)?
+    let db: fdb.Pool = ready(config, sp)?
+    defer fdb.Pool.close(move db)
+    let bell: Shared<Mutex<fdb.Database>> = connect(config)?
+    defer disconnect(move bell)
+    /// The key each consumer claimed last here.
+    let turns: Shared<Mutex<Map<str, str>>> = Shared.new_mutex<Map<str, str>>(Map.new())
+
+    fn load(streams: Vec<str>, command_id: str) -> Loaded fails { StoreError } { tx<Loaded>(db) { mut d, mut t => try f_load(mut d, mut t, sp, streams, command_id) }? }
+    fn history(stream: str, after: u64, upto: u64, limit: u64) -> Vec<Entry> fails { StoreError } { do_history(db, sp, stream, after, upto, limit)? }
+    fn commit(c: Commit) -> () fails { StoreError } { tx<()>(db) { mut d, mut t => try f_commit(mut d, mut t, sp, c) }? }
+    fn claim(consumer: str, o: ClaimOptions) -> Option<Batch> fails { StoreError } {
+        let last = turns.with_mutex({ mut m => m.get_cloned(consumer) }) ?? ""
+        let got = do_claim(db, sp, consumer, o, last)?
+        if got is .Some(b) {
+            let key = b.key.clone()
+            turns.with_mutex { mut m => m.insert(consumer.clone(), key.clone()) }
+        }
+        got
+    }
+    fn ack(b: Batch, from: u64, count: u64, keep_ms: u64) -> () fails { StoreError } { tx<()>(db) { mut d, mut t => try f_ack(mut d, mut t, sp, b, from, count, keep_ms) }? }
+    fn nack(b: Batch, why: str, delay_ms: u64) -> () fails { StoreError } { tx<()>(db) { mut d, mut t => try f_nack(mut d, mut t, sp, b, why, delay_ms) }? }
+    fn revive(consumer: str, key: str) -> bool fails { StoreError } { tx<bool>(db) { mut d, mut t => try f_revive(mut d, mut t, sp, consumer, key) }? }
+    fn seen(consumer: str, stream: str, version: u64) -> bool fails { StoreError } { tx<bool>(db) { mut d, mut t => try f_seen(mut d, mut t, sp, consumer, stream, version) }? }
+
+    fn schedule(kind: str, id: str, command: str, at_ms: u64, root: str) -> bool fails { StoreError } { tx<bool>(db) { mut d, mut t => try f_schedule(mut d, mut t, sp, kind, id, command, at_ms, root) }? }
+    fn unschedule(kind: str, id: str) -> bool fails { StoreError } { tx<bool>(db) { mut d, mut t => try f_settle(mut d, mut t, sp, kind, id, .None, .None, .None) }? }
+    fn claim_due(kind: str, lease_ms: u64, claims: u64) -> Option<Due> fails { StoreError } { tx<Option<Due>>(db) { mut d, mut t => try f_claim_due(mut d, mut t, sp, kind, lease_ms, claims) }? }
+    fn finish(x: Due) -> () fails { StoreError } {
+        let held = tx<bool>(db) { mut d, mut t => try f_settle(mut d, mut t, sp, x.kind, x.id, .Some(x.lease), .None, .None) }?
+        if !held { fail StoreError.Conflict }
+    }
+    fn postpone(x: Due, why: str, delay_ms: u64) -> () fails { StoreError } {
+        let at_ms = wall_ms() + delay_ms
+        let held = tx<bool>(db) { mut d, mut t => try f_settle(mut d, mut t, sp, x.kind, x.id, .Some(x.lease), .Some(at_ms), .Some(why.clone())) }?
+        if !held { fail StoreError.Conflict }
+    }
+    fn revive_timer(kind: str, id: str) -> bool fails { StoreError } { tx<bool>(db) { mut d, mut t => try f_revive_timer(mut d, mut t, sp, kind, id) }? }
+
+    fn register(kind: str, consumer: str) -> Installed fails { StoreError } { tx<Installed>(db) { mut d, mut t => try f_register(mut d, mut t, sp, kind, consumer) }? }
+    fn next_stream(kind: str, after: str) -> Option<Recorded> fails { StoreError } { tx<Option<Recorded>>(db) { mut d, mut t => try f_next_stream(mut d, mut t, sp, kind, after) }? }
+    fn refill(kind: str, consumer: str, stream: str, upto: u64, keys: Vec<(u64, str)>, change: Change) -> () fails { StoreError } { do_refill(db, sp, kind, consumer, stream, upto, keys, change)? }
+    fn open(kind: str, consumer: str) -> () fails { StoreError } { tx<()>(db) { mut d, mut t => try f_open(mut d, mut t, sp, kind, consumer) }? }
+    fn close(consumer: str) -> () fails { StoreError } { do_shut(db, sp, consumer, false)? }
+    fn uninstall(consumer: str) -> () fails { StoreError } { do_shut(db, sp, consumer, true)? }
+    fn replace(r: Replace) -> bool fails { StoreError } { do_replace(db, sp, r)? }
+
+    fn keep_key(subject: str, key: str) -> Option<str> fails { StoreError } { tx<Option<str>>(db) { mut d, mut t => try f_keep_key(mut d, mut t, sp, subject, key) }? }
+    fn find_key(subject: str) -> Option<str> fails { StoreError } { tx<Option<str>>(db) { mut d, mut t => try f_find_key(mut d, mut t, sp, subject) }? }
+    fn shred_key(subject: str) -> bool fails { StoreError } { tx<bool>(db) { mut d, mut t => try f_shred_key(mut d, mut t, sp, subject) }? }
+
+    fn status() -> Vec<Lag> fails { StoreError } { tx<Vec<Lag>>(db) { mut d, mut t => try f_status(mut d, mut t, sp) }? }
+    fn prune(days: u64) -> u64 fails { StoreError } { do_prune(db, sp, days)? }
+    fn offload(days: u64) -> u64 fails { StoreError } { do_offload(db, sp, days)? }
+    fn wait(max_ms: u64) -> () fails { StoreError } {
+        let done = bell.with_mutex { mut d => try d.changed(at(sp, BELL, []), max_ms) }
+        if done is .Err(e) { fail trouble(e) }
+    }
+    fn started() -> u64 { 0 }
+    fn note(_n: Note) -> () {}
+}

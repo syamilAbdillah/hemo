@@ -1,4 +1,7 @@
-/// The example as a program. Reads DATABASE_URL, for both the events and its own table `bank.summaries`.
+/// The example as a program. FDB_CLUSTER is what is in the file `fdb.cluster`, such as
+/// `docker:docker@127.0.0.1:4500`; the events and the program's own table of summaries are both there.
+/// `offload` moves old events to the bucket S3_URL, such as `https://my-bucket.s3.eu-west-1.amazonaws.com`,
+/// with S3_REGION, S3_KEY and S3_SECRET. Once it has, every process needs these.
 /// Those could as well be two databases: Hemo knows nothing of the second.
 ///
 /// CMD is the command id: sending the same one twice is safe.
@@ -15,7 +18,6 @@ priv struct Usage {}
 
 const USAGE: str = """
     usage: domain VERB
-      migrate                         create or upgrade the tables
       install                         install new consumers, after every process runs this version
       uninstall CONSUMER              forget a consumer and what it had not handled
       worker                          run policies, sagas, scheduled commands, the projection and the audit log
@@ -25,6 +27,8 @@ const USAGE: str = """
       revive CONSUMER KEY             retry a parked key
       revive-timer KIND ID            retry a parked scheduled command
       prune DAYS                      remove old receipts and finished timers
+      offload DAYS                    move older events to S3_URL
+      export                          every event and state, one per line
       replay TAP                      deliver all history to a tap again
       rename FROM TO                  change an account's name inside other accounts' events
       erase ID                        remove an account and its history
@@ -84,10 +88,36 @@ priv fn bench(accounts: u64, commands: u64) -> str needs { hemo.EventStore, std.
     "ok $commands commands in $ms ms, $failed failed"
 }
 
+/// Separated by tabs, for other tools.
+priv fn export() -> Vec<str> needs { hemo.EventStore } fails { hemo.StoreError } {
+    let out: Vec<str> = []
+    for kind in ["account", "order", "trip"] {
+        let last = ""
+        while hemo.EventStore.next_stream(kind, last)? is .Some(s) {
+            let after: u64 = 0
+            while true {
+                let page = hemo.EventStore.history(s.stream, after, s.version, 1000)?
+                if page.len() == 0 { break }
+                for e in page { out.push("event\t${s.stream}\t${e.meta.seq}\t${e.meta.command_id}\t${e.event}") }
+                after = page[page.len() - 1].meta.seq
+            }
+            let now = hemo.EventStore.load([s.stream.clone()], "")?.instances[0].clone()
+            out.push("state\t${s.stream}\t${now.version}\t\t${now.state ?? ""}")
+            last = s.stream.clone()
+        }
+    }
+    out
+}
+
+priv fn bucket() -> hemo_s3.Bucket needs { std.sys.Env } {
+    hemo_s3.Bucket { url: std.sys.Env.var("S3_URL") ?? "", zone: std.sys.Env.var("S3_REGION") ?? "us-east-1", key_id: std.sys.Env.var("S3_KEY") ?? "", secret: std.sys.Env.var("S3_SECRET") ?? "" }
+}
+
 priv fn run(args: Vec<str>) -> (str, u8) needs { hemo.EventStore, account.SummaryTable, std.sys.Clock } fails { Usage, hemo.StoreError, account.TableError, std.Malformed, std.Overflow, std.NotFound } {
     let verb = args.get(0)?
     if verb == "total" { return (std.json.encode<account.Summary>(account.SummaryTable.total()?), 0) }
     if verb == "install" { return ("ok installed ${std.text.join(hemo.install(shop.Bank {})?, " ")}", 0) }
+    if verb == "export" { return (std.text.join(export()?, "\n"), 0) }
     if verb == "status" {
         let out: Vec<str> = []
         let parked = false
@@ -107,15 +137,15 @@ priv fn run(args: Vec<str>) -> (str, u8) needs { hemo.EventStore, account.Summar
         return (match hemo.saga_status<str>(shop.TRIP, id)? { .NotStarted => "not started", .Running => "running", .Undoing(why) => "undoing: $why", .Failed(why) => "failed: $why", .Done(out) => "done: $out" }, 0)
     }
     if verb == "uninstall" { hemo.EventStore.uninstall(id)?; return ("ok uninstalled", 0) }
-    if verb == "prune" {
+    if verb == "prune" || verb == "offload" {
         let days = std.num.parse_u64(id)?
         let total: u64 = 0
         while true {
-            let n = hemo.EventStore.prune(days)?
+            let n = if verb == "prune" { hemo.EventStore.prune(days)? } else { hemo.EventStore.offload(days)? }
             if n == 0 { break }
             total += n
         }
-        return ("ok removed $total", 0)
+        return (if verb == "prune" { "ok removed $total" } else { "ok moved $total" }, 0)
     }
     let command_id = args.get(2)?
     if verb == "rename" { return ("ok changed ${hemo.rewrite(shop.Bank {}, "account", .All, account.Rename { from: id, to: command_id })?} events", 0) }
@@ -162,25 +192,16 @@ priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { st
     match std.sys.Env.var(name) { .None => fallback, .Some(s) => std.num.parse_u64(s)? }
 }
 
-priv fn pg_failure(e: pg.Error) -> str {
-    match e {
-        .Config(why) => why.clone(),
-        .Closed => "connection closed",
-        .Io(why) | .Protocol(why) | .Auth(why) | .Tls(why) | .Codec(why) | .Unsupported(why) => "postgres: $why",
-        .Server(s) => "postgres: ${std.text.show(s)}",
-    }
-}
-
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let (out, status) = try {
-            let config = pg.Config.from_url(std.sys.Env.var("DATABASE_URL") ?? "")?
-            if args.len() > 0 && args[0] == "migrate" {
-                hemo.migrate(config)?
-                account.create_table(config)?
-                ("ok migrated", 0u8)
-            } else if args.len() > 2 && args[0] == "token" {
+            let cluster = std.sys.Env.var("FDB_CLUSTER") ?? ""
+            let config = hemo.FoundationConfig { cluster: cluster.clone() }
+            // For a bucket on this machine.
+            let plain = (std.sys.Env.var("S3_URL") ?? "").starts_with("http://")
+            let fetch = http.ClientFetchConfig { allow_http: plain, allow_private_ips: plain }
+            if args.len() > 2 && args[0] == "token" {
                 let roles: Vec<str> = []
                 for role in args[3..args.len()] { roles.push(role.clone()) }
                 let until_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000 + std.num.parse_u64(args[2])? * 3_600_000
@@ -190,7 +211,7 @@ pub fn main() -> u8 {
                 if secret.len() < 16 { ("TOKEN_SECRET must have at least 16 characters", 2u8) } else {
                     let port = std.num.parse_u64(args[1])?
                     let traces = std.sys.Env.var("TRACES") ?? ""
-                    let clean = provide { hemo.EventStore.Postgres(config), hemo.Metrics.Memory, hemo.EventStore.Observed("domain-web", traces), account.SummaryTable.Postgres(config) } { serve(port, secret)? }
+                    let clean = provide { http.DnsLookup, http.ClientFetch(fetch), hemo_s3.Archive(bucket()), hemo.EventStore.Foundation(config), hemo.Metrics.Memory, hemo.EventStore.Observed("domain-web", traces), account.SummaryTable.Foundation(cluster) } { serve(port, secret)? }
                     if clean { ("ok stopped", 0u8) } else { ("lost the database", 1u8) }
                 }
             } else if args.len() > 0 && args[0] == "worker" {
@@ -204,7 +225,7 @@ pub fn main() -> u8 {
                 while true {
                     // Nothing is lost while the database is away: unacknowledged events are still in it.
                     let why = try {
-                        provide { hemo.EventStore.Postgres(config), hemo.Metrics.Memory, hemo.EventStore.Observed("domain-worker", traces), account.SummaryTable.Postgres(config) } { work(s, stop)? }
+                        provide { http.DnsLookup, http.ClientFetch(fetch), hemo_s3.Archive(bucket()), hemo.EventStore.Foundation(config), hemo.Metrics.Memory, hemo.EventStore.Observed("domain-worker", traces), account.SummaryTable.Foundation(cluster) } { work(s, stop)? }
                         break
                     } catch {
                         hemo.StoreError.Conflict => "store conflict",
@@ -212,7 +233,7 @@ pub fn main() -> u8 {
                         hemo.StoreError.Corrupt(why) => why,
                         hemo.StoreError.Invalid(why) => why,
                         hemo.StoreError.Backend(why) => why,
-                        e => pg_failure(e),
+                        account.TableError { why } => "summaries: $why",
                     }
                     std.sys.Stdio.eprintln("worker: $why, reconnecting")
                     if stopping(stop) { break }
@@ -220,7 +241,7 @@ pub fn main() -> u8 {
                 }
                 ("ok stopped", 0u8)
             } else {
-                provide { hemo.EventStore.Postgres(config), account.SummaryTable.Postgres(config) } { run(args)? }
+                provide { http.DnsLookup, http.ClientFetch(fetch), hemo_s3.Archive(bucket()), hemo.EventStore.Foundation(config), account.SummaryTable.Foundation(cluster) } { run(args)? }
             }
         } catch {
             Usage {} | std.NotFound {} => (USAGE, 2u8),
@@ -232,7 +253,6 @@ pub fn main() -> u8 {
             hemo.StoreError.Invalid(why) => (why, 1u8),
             hemo.StoreError.Backend(why) => ("store: $why", 1u8),
             account.TableError { why } => ("summaries: $why", 1u8),
-            e => (pg_failure(e), 1u8),
         }
         std.sys.Stdio.write_out("$out\n") ?? ()
         status

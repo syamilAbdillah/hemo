@@ -1,0 +1,296 @@
+/// Connections to the cluster's processes. Requests to any number of them can be under way at once;
+/// everything is driven from inside a call that waits.
+namespace fdb
+
+/// What the client needs from the system.
+pub bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+
+priv const MS: u64 = 1_000_000
+priv const CONNECT_MS: u64 = 3000
+/// Ask a silent process whether it is still there after this long, and give up on it after `DEAD_MS`.
+priv const PING_MS: u64 = 1000
+priv const DEAD_MS: u64 = 5000
+priv const MAX_FRAME: u64 = 104857600
+priv const READ_SIZE: u64 = 262144
+/// A flag in the version we send: we speak the table format.
+priv const OBJECT_SERIALIZER: u64 = 0x1000000000000000
+priv const COMPATIBLE: u64 = 0xFFFFFFFFFFFF0000
+
+priv linear struct Link {
+    at: std.sys.SocketAddr
+    fd: std.os.Fd
+    serial: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    /// The process said hello.
+    greeted: bool
+    blocked: bool
+    heard_ns: u64
+    pinged_ns: u64
+}
+
+priv enum Outcome {
+    Waiting
+    Answered(Vec<u8>)
+    /// The connection broke or the endpoint is gone. The request may have been handled.
+    Lost
+}
+
+/// A request that was sent.
+priv struct Call { reply: Uid, to: Endpoint, outcome: Outcome }
+
+linear struct Wires {
+    links: Vec<Link>
+    poll: std.sys.Poller
+    calls: Vec<Call>
+    /// Unique ids for replies and for keys that no other client has.
+    seed: Uid
+    count: u64
+    turned_ns: u64
+}
+
+priv fn unreachable(what: str, e: std.sys.IoError) -> Error { .Unreachable("$what: ${std.text.show(e)}") }
+
+fn Wires.open() -> Wires needs { Io } fails { Error } {
+    let random = std.sys.Random.bytes(16) catch { e => fail Error.Unreachable("no random bytes: ${std.text.show(e)}") }
+    let seed = Uid { a: std.bytes.load_u64_le(random, 0), b: std.bytes.load_u64_le(random, 8) }
+    let poll = std.sys.Poll.open() catch { e => fail unreachable("poll", e) }
+    Wires { links: Vec.new_linear<Link>(), poll: move poll, calls: [], seed, count: 0, turned_ns: 0 }
+}
+
+fn Wires.close(move w: Wires) needs { Io } {
+    let Wires { links, poll, .. } = move w
+    Vec.drain_with(move links) { move l => close_link(move l) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn close_link(move l: Link) needs { Io } {
+    let Link { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// An id nobody else has. Bit 0 of the first word stays clear: it marks streams.
+fn Wires.fresh(mut w: Wires) -> Uid {
+    w.count += 1
+    Uid { a: std.u64.wrapping_add(w.seed.a, w.count << 1) & 0xFFFFFFFFFFFFFFFE, b: w.seed.b }
+}
+
+priv fn hello() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(44)
+    b.push_u32_le(40)
+    b.push_u64_le(PROTOCOL | OBJECT_SERIALIZER)
+    // No address to reach us at, and no id: we take answers on this connection only.
+    b.resize(44, 0)
+    b
+}
+
+priv fn push_frame(mut tx: std.bytes.Bytes, token: Uid, payload: [u8]) {
+    let at = tx.len()
+    tx.push_u32_le((payload.len() + 16).to_u32())
+    tx.push_u64_le(0)
+    tx.push_u64_le(token.a)
+    tx.push_u64_le(token.b)
+    tx.push_bytes(payload)
+    tx.put_u64_le(at + 4, xxh3(tx.view_of()[at + 12..]))
+}
+
+priv fn link_to(w: Wires, at: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..w.links.len_linear() { if w.links[i].at == at { return .Some(i) } }
+    .None
+}
+
+priv fn connect(mut w: Wires, at: std.sys.SocketAddr) needs { Io } fails { Error } {
+    let name = at.text()
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: (CONNECT_MS / 1000).to_i64(), nsec: 0 })) catch { e => fail unreachable("connect to $name", e) }
+    w.count += 1
+    let serial = w.count
+    let ready: Option<Error> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut w.poll, fd.borrow(), std.sys.Token { raw: serial }, std.sys.Interest.of(.Readable))?
+        .None
+    } catch { e => .Some(unreachable("connect to $name", e)) }
+    if ready is .Some(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let now = std.sys.Clock.now()
+    w.links.push_linear(Link { at, fd: move fd, serial, rx: std.bytes.Bytes.new(), tx: hello(), greeted: false, blocked: false, heard_ns: now, pinged_ns: now })
+}
+
+/// Closes a connection. Whatever waited on it is lost.
+priv fn drop_link(mut w: Wires, i: u64) needs { Io } {
+    let l = w.links.swap_remove(i) catch { std.NotFound { .. } => return }
+    std.sys.Poll.deregister_fd(mut w.poll, l.fd.borrow()) ?? ()
+    for c in mut w.calls { if c.to.at == l.at && c.outcome is .Waiting { c.outcome = .Lost } }
+    close_link(move l)
+}
+
+/// Sends a request whose answer comes under `reply`. When this fails, nothing was sent.
+fn Wires.send(mut w: Wires, to: Endpoint, reply: Uid, body: [u8]) needs { Io } fails { Error } {
+    // An idle connection may have been closed by the other side, which only reading shows.
+    if link_to(w, to.at) is .Some(_) { w.turn(0)? }
+    if link_to(w, to.at).is_none() { connect(mut w, to.at)? }
+    let .Some(i) = link_to(w, to.at) else { fail Error.Unreachable("no connection") }
+    if !is_awaited(w, to.at) {
+        w.links[i].heard_ns = std.sys.Clock.now()
+        w.links[i].pinged_ns = w.links[i].heard_ns
+    }
+    push_frame(mut w.links[i].tx, to.token, body)
+    w.calls.push(Call { reply, to, outcome: .Waiting })
+    if !flush(mut w, i) { drop_link(mut w, i) }
+}
+
+/// Writes what it can. False when the connection is broken.
+priv fn flush(mut w: Wires, i: u64) -> bool needs { Io } {
+    let sent: u64 = 0
+    let ok = true
+    let blocked = false
+    while sent < w.links[i].tx.len() && ok && !blocked {
+        try { sent += std.sys.Net.send_from(w.links[i].fd, w.links[i].tx, sent)? } catch {
+            e => if e.kind is .WouldBlock { blocked = true } else if !e.is_interrupted() { ok = false }
+        }
+    }
+    w.links[i].tx.consume(sent)
+    if ok && blocked != w.links[i].blocked {
+        let want = if blocked { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        try { std.sys.Poll.modify_fd(mut w.poll, w.links[i].fd.borrow(), std.sys.Token { raw: w.links[i].serial }, want)? } catch { _ => ok = false }
+        w.links[i].blocked = blocked
+    }
+    ok
+}
+
+priv fn is_awaited(w: Wires, at: std.sys.SocketAddr) -> bool {
+    for c in w.calls { if c.to.at == at && c.outcome is .Waiting { return true } }
+    false
+}
+
+/// Handles what arrives within `timeout_ns`; returns as soon as something did.
+fn Wires.turn(mut w: Wires, timeout_ns: u64) needs { Io } fails { Error } {
+    // Nobody listened between calls, so silence until now says nothing.
+    let now = std.sys.Clock.now()
+    if now > w.turned_ns + PING_MS * MS { for i in 0..w.links.len_linear() { w.links[i].heard_ns = now } }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(timeout_ns)) catch { e => if e.is_interrupted() { 0u64 } else { fail unreachable("poll", e) } }
+    for e in events {
+        let i: u64 = 0
+        while i < w.links.len_linear() && w.links[i].serial != e.token.raw { i += 1 }
+        if i == w.links.len_linear() { continue }
+        let alive = !e.writable || flush(mut w, i)
+        if !alive || !receive(mut w, i)? { drop_link(mut w, i) }
+    }
+    check_silent(mut w)
+    w.turned_ns = std.sys.Clock.now()
+}
+
+/// Reads all there is. False when the connection is closed or carries nonsense.
+priv fn receive(mut w: Wires, i: u64) -> bool needs { Io } fails { Error } {
+    let open = true
+    let more = true
+    let heard = false
+    while more {
+        let rx = std.mem.take(mut w.links[i].rx)
+        try {
+            let n = std.sys.Net.recv_upto(w.links[i].fd, mut rx, READ_SIZE)?
+            if n == 0 { open = false; more = false } else { heard = true }
+        } catch { e => if e.kind is .WouldBlock { more = false } else if !e.is_interrupted() { open = false; more = false } }
+        w.links[i].rx = move rx
+        // Not after the loop: a fast sender must not make us keep it all.
+        if heard && !take_frames(mut w, i)? { return false }
+    }
+    if heard { w.links[i].heard_ns = std.sys.Clock.now() }
+    open
+}
+
+priv fn take_frames(mut w: Wires, i: u64) -> bool needs { Io } fails { Error } {
+    let from: u64 = 0
+    if !w.links[i].greeted {
+        let d = w.links[i].rx.view_of()
+        if d.len() < 4 { return true }
+        let len = std.bytes.load_u32_le(d, 0).to_u64()
+        if len < 8 || len > 1000 { return false }
+        if d.len() < 4 + len { return true }
+        let theirs = std.bytes.load_u64_le(d, 4) & ~OBJECT_SERIALIZER
+        if theirs & COMPATIBLE != PROTOCOL & COMPATIBLE {
+            fail Error.Protocol("${w.links[i].at.text()} runs another version of FoundationDB (protocol ${std.enc.hex_str(d[4..12])}); this client speaks 7.4")
+        }
+        from = 4 + len
+        w.links[i].greeted = true
+    }
+    let sound = true
+    while sound {
+        let d = w.links[i].rx.view_of()
+        if d.len() - from < 12 { break }
+        let len = std.bytes.load_u32_le(d, from).to_u64()
+        if len < 16 || len > MAX_FRAME { sound = false; break }
+        if d.len() - from < 12 + len { break }
+        let frame = d[from + 12..from + 12 + len]
+        if xxh3(frame) != std.bytes.load_u64_le(d, from + 4) { sound = false; break }
+        let token = Uid { a: std.bytes.load_u64_le(frame, 0), b: std.bytes.load_u64_le(frame, 8) }
+        let body = frame[16..].to_vec()
+        from += 12 + len
+        deliver(mut w, i, token, move body)
+    }
+    w.links[i].rx.consume(from)
+    sound
+}
+
+priv const ENDPOINT_NOT_FOUND_STREAM: u64 = 0
+
+priv fn deliver(mut w: Wires, i: u64, token: Uid, move body: Vec<u8>) {
+    let at = w.links[i].at
+    if token.a != std.u64.MAX {
+        for c in mut w.calls { if c.reply == token && c.outcome is .Waiting { c.outcome = .Answered(move body); return } }
+        return
+    }
+    // A damaged one of these is ignored: the answer it was about then never comes, and times out.
+    if token.b == PING_STREAM {
+        let reply = ping_reply(body) ?? Uid { a: 0, b: 0 }
+        push_frame(mut w.links[i].tx, reply, pong())
+    }
+    if token.b == ENDPOINT_NOT_FOUND_STREAM {
+        let gone = missing_endpoint(body) ?? Uid { a: 0, b: 0 }
+        for c in mut w.calls { if c.to.at == at && c.to.token == gone && c.outcome is .Waiting { c.outcome = .Lost } }
+    }
+}
+
+priv fn ping_reply(d: [u8]) -> Uid fails { Malformed } { root(d)?.table(d, 0)?.table(d, 0)?.id(d, 0)? }
+
+priv fn missing_endpoint(d: [u8]) -> Uid fails { Malformed } { root(d)?.id(d, 0)? }
+
+/// Pings processes that owe an answer and have been quiet, and drops those that stay quiet.
+priv fn check_silent(mut w: Wires) needs { Io } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < w.links.len_linear() {
+        let at = w.links[i].at
+        let alive = true
+        if is_awaited(w, at) {
+            if now > w.links[i].heard_ns + DEAD_MS * MS { alive = false }
+            else if now > w.links[i].heard_ns + PING_MS * MS && now > w.links[i].pinged_ns + PING_MS * MS {
+                let reply = w.fresh()
+                push_frame(mut w.links[i].tx, well_known(at, PING_STREAM).token, ping(reply))
+                w.links[i].pinged_ns = now
+            }
+        }
+        if alive && w.links[i].tx.len() > 0 && !w.links[i].blocked { alive = flush(mut w, i) }
+        if alive { i += 1 } else { drop_link(mut w, i) }
+    }
+}
+
+/// Waits for an answer until `until_ns`. `Waiting` when there is none yet; the request stays known.
+fn Wires.wait(mut w: Wires, reply: Uid, until_ns: u64) -> Outcome needs { Io } fails { Error } {
+    while true {
+        for i in 0..w.calls.len() {
+            if w.calls[i].reply != reply || w.calls[i].outcome is .Waiting { continue }
+            let c = w.calls.remove(i) catch { std.NotFound { .. } => return .Lost }
+            return c.outcome
+        }
+        let now = std.sys.Clock.now()
+        if now >= until_ns { return .Waiting }
+        w.turn(std.num.min(until_ns - now, 500 * MS))?
+    }
+    .Lost
+}
+
+/// Stops waiting for an answer.
+fn Wires.forget(mut w: Wires, reply: Uid) { w.calls.retain { c => c.reply != reply } }

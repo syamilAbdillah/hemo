@@ -72,18 +72,6 @@ priv fn stored<T>(move r: Result<T, StoreError>) -> Result<T, Stop> {
 /// A command id used for something else must be noticed, but the command itself is not kept.
 priv fn digest(command: str) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(command))) }
 
-/// Whether JSON text has the escape for a zero byte in it. Postgres cannot search such text.
-priv fn has_zero(json: str) -> bool {
-    if !json.contains("\\u0000") { return false }
-    let escaped = false
-    for i in 0..json.len() {
-        let rest = json[i..i + 1]
-        if escaped { if rest == "u" && json[i..json.len()].starts_with("u0000") { return true }; escaped = false; continue }
-        escaped = rest == "\\"
-    }
-    false
-}
-
 /// Position of an instance in `reads`, after loading it if this is the first time.
 priv fn Tx.touch(mut tx: Tx, kind: str, id: str, ask: Ask -> Answer) -> Result<u64, Stop> needs { EventStore } {
     let stream = "$kind/$id"
@@ -140,7 +128,6 @@ priv fn Tx.ctx(tx: Tx, i: u64) -> Ctx {
 priv fn Tx.add(mut tx: Tx, i: u64, ctx: Ctx, a: Answer, old: bool, ask: Ask -> Answer) -> Result<(), Stop> {
     if a.rejected is .Some(json) { return .Err(.Rejected(json.clone())) }
     if a.fault is .Some(why) { return invalid(why) }
-    for json in a.events { if has_zero(json) { return invalid("a zero byte in an event") } }
     let entries: Vec<Entry> = []
     for n in 0..a.events.len() { entries.push(Entry { meta: meta_for(ctx, n, tx.root), event: a.events[n].clone() }) }
     let kind = tx.reads[i].kind.clone()
@@ -206,8 +193,6 @@ priv fn run_tx(home: str, command_id: str, command: str, first: Vec<str>, o: Sen
 }
 
 priv fn try_tx(home: str, command_id: str, command: str, first: Vec<str>, o: SendOptions, mut repeated: bool, body: (mut Tx) -> Result<(), Stop>) -> Result<Receipt, SendError<str>> needs { EventStore } {
-    // Postgres can store neither, and memory should not hide that.
-    if home.contains("\u{0}") || command_id.contains("\u{0}") { return .Err(.Invalid("a zero byte in an id")) }
     let streams: Vec<str> = [home.clone()]
     for s in first { if s != home { streams.push(s.clone()) } }
     for _ in 0..MAX_ATTEMPTS {

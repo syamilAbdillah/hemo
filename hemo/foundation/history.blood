@@ -1,0 +1,224 @@
+/// Reading and committing.
+namespace hemo
+
+/// Runs `body` in a transaction and commits it. When `body` answers with an error, nothing is written:
+/// it must do so before its first write.
+priv fn tx<T>(db: fdb.Pool, body: |mut fdb.Database, mut fdb.Transaction| -> Result<Result<T, StoreError>, fdb.Error>) -> T needs { fdb.Io } fails { StoreError } {
+    match move (try db.run<Result<T, StoreError>> { mut d, mut t => body(mut d, mut t) }) {
+        .Ok(.Ok(v)) => v
+        .Ok(.Err(e)) => fail e
+        .Err(e) => fail trouble(e)
+    }
+}
+
+priv fn trouble(e: fdb.Error) -> StoreError {
+    match e {
+        .Code(2101) => .Invalid("too much to write at once: more than 10 MB")
+        .Code(2102) => .Invalid("an id is too long")
+        // Kept losing until time was up.
+        .Code(fdb.NOT_COMMITTED) => .Conflict
+        _ => .Backend(e.name())
+    }
+}
+
+@derive(std.Json)
+priv struct Installation { ready: bool, closed: bool }
+
+/// Who is installed for `kind`. A commit after this fails if that changed.
+priv fn members(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str) -> Vec<str> needs { fdb.Io } fails { fdb.Error } {
+    let out: Vec<str> = []
+    for p in t.range(mut d, inside(at(sp, MEMBER, [kind.clone()])))? {
+        let i = names_at(sp)
+        let _ = take_name(p.key, mut i)
+        out.push(take_name(p.key, mut i))
+    }
+    out
+}
+
+priv fn f_load(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, streams: Vec<str>, command_id: str) -> Result<Loaded, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let keys: Vec<Vec<u8>> = [at(sp, HEAD, [s.clone()]) for s in streams]
+    keys.push(at(sp, RECEIPT, [streams[0].clone(), command_id.clone()]))
+    let got = get_big(mut d, mut t, keys, false)?
+    let instances: Vec<Instance> = []
+    for i in 0..streams.len() {
+        let .Some(v) = got[i] else { instances.push(Instance { version: 0, state_version: 0, state: .None }); continue }
+        let .Some(h) = read_head(v) else { return damaged("the state of ${streams[i]}") }
+        instances.push(Instance { version: h.version, state_version: h.state_version, state: .Some(h.state) })
+    }
+    let receipt: Option<Receipt> = .None
+    if got[streams.len()] is .Some(v) { receipt = .Some(json_of<Receipt>(v.view_of()[8..], "receipt $command_id")?) }
+    .Ok(Loaded { instances: move instances, receipt: move receipt, now_ms: wall_ms() })
+}
+
+/// What was found of a stretch of history: events, or where they are.
+priv enum Stretch { Here(Vec<Entry>), Packed(Segment) }
+
+priv const PAGE_BYTES: u64 = 4_000_000
+
+priv fn f_history(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, stream: str, after: u64, upto: u64, limit: u64) -> Result<Stretch, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if upto <= after || limit == 0 { return .Ok(.Here([])) }
+    // Packs hold the oldest events, so the first one that ends after `after` comes before the rest.
+    let packed = t.peek_range(mut d, fdb.Range { begin: segment_key(sp, stream, after + 1), limit: 1, ..inside(at(sp, SEGMENT, [stream.clone()])) })?
+    if packed.len() == 1 {
+        let s = read_segment(stream, packed[0])?
+        if s.from <= upto { return .Ok(.Packed(move s)) }
+        return .Ok(.Here([]))
+    }
+    let base = at(sp, EVENT, [stream.clone()])
+    let range = fdb.Range { begin: num(base.clone(), after + 1), end: beyond(num(base.clone(), upto)), limit, bytes: PAGE_BYTES }
+    let out: Vec<Entry> = []
+    let pairs = t.peek_range(mut d, range)?
+    let i: u64 = 0
+    while i < pairs.len() {
+        let n = base.len()
+        let seq = take_num(pairs[i].key, mut n)
+        let parts = parts_of(pairs[i].value)
+        let whole = pairs[i].value.view_of()[2..].to_vec()
+        if i + parts <= pairs.len() {
+            for k in 1..parts { whole.append_copy(pairs[i + k].value) }
+        } else {
+            // The page ends inside this event.
+            let missing: Vec<Vec<u8>> = [part_key(num(base.clone(), seq), k) for k in 1..parts]
+            for m in t.peek_all(mut d, missing)? { if m is .Some(x) { whole.append_copy(x) } }
+        }
+        out.push(read_entry(stream, seq, whole)?)
+        i += parts
+    }
+    .Ok(.Here(move out))
+}
+
+priv fn do_history(db: fdb.Pool, sp: Space, stream: str, after: u64, upto: u64, limit: u64) -> Vec<Entry> needs { fdb.Io, Archive } fails { StoreError } {
+    for _ in 0..MAX_ATTEMPTS {
+        let found = tx<Stretch>(db) { mut d, mut t => try f_history(mut d, mut t, sp, stream, after, upto, limit) }?
+        match move found {
+            .Here(all) => return all
+            // Gone means that another pack took its place in the meantime: look again.
+            .Packed(s) => if load_segment(db, sp, stream, s)? is .Some(all) {
+                let out: Vec<Entry> = []
+                for x in all { if x.meta.seq > after && x.meta.seq <= upto && out.len() < limit { out.push(x.clone()) } }
+                return out
+            }
+        }
+    }
+    fail StoreError.Backend("the archive has lost events of $stream")
+}
+
+/// The deliveries that one transaction adds.
+priv struct Added { n: u32, now: u64, marked: Set<str>, counts: Map<str, i64> }
+
+priv fn adding(now: u64) -> Added { Added { n: 0, now, marked: Set.new(), counts: Map.new() } }
+
+priv fn enqueue(mut t: fdb.Transaction, sp: Space, mut a: Added, consumer: str, key: str, stream: str, seq: u64, change: Change) {
+    let v: Vec<u8> = [change_code(change)]
+    v.push_u64_le(seq)
+    v.push_u64_le(a.now)
+    v.append_move(std.bytes.of_str(stream))
+    let after: Vec<u8> = []
+    after.push_u32_be(a.n)
+    a.n += 1
+    t.set_stamped_key(at(sp, QUEUE, [consumer.clone(), key.clone()]), after, v)
+    t.set_stamped_key(pending_key(sp, stream, seq, consumer), after, std.bytes.of_str(key))
+    if a.marked.insert(pair(consumer, key)) { t.min(at(sp, WAITING, [consumer.clone(), key.clone()]), a.now) }
+    a.counts.insert(consumer.clone(), (a.counts.get_cloned(consumer) ?? 0) + 1)
+}
+
+/// Counts what was added and wakes whoever waits.
+priv fn announce(mut t: fdb.Transaction, sp: Space, a: Added) {
+    for c in a.counts.keys_view() { t.add(at(sp, COUNT, [c.clone()]), a.counts.get_cloned(c) ?? 0) }
+    if a.n > 0 { t.add(at(sp, BELL, []), 1) }
+}
+
+priv fn pending_key(sp: Space, stream: str, seq: u64, consumer: str) -> Vec<u8> {
+    let k = num(at(sp, PENDING, [stream.clone()]), seq)
+    k.append_move(std.bytes.of_str(consumer))
+    k.push(0)
+    k
+}
+
+priv fn change_code(c: Change) -> u8 { match c { .New => 0, .Rewritten => 1, .Removed => 2, .Replayed => 3 } }
+
+priv fn change_of(code: u8) -> Change { match code { 1 => .Rewritten, 2 => .Removed, 3 => .Replayed, _ => .New } }
+
+priv const DAY_MS: u64 = 86_400_000
+
+priv fn put_event(mut t: fdb.Transaction, sp: Space, x: Entry, fresh: bool) {
+    let b: Vec<u8> = []
+    put_entry(mut b, x)
+    put_big(mut t, num(at(sp, EVENT, [x.meta.stream.clone()]), x.meta.seq), b, fresh)
+}
+
+priv fn day_key(sp: Space, day: u64, stream: str) -> Vec<u8> {
+    let k = num(at(sp, DAY, []), day)
+    k.append_move(std.bytes.of_str(stream))
+    k
+}
+
+priv fn aged_key(sp: Space, at_ms: u64, letter: u8, a: str, b: str) -> Vec<u8> {
+    let k = num(at(sp, AGED, []), at_ms)
+    k.append_move(at(Space { prefix: [] }, letter, [a.clone(), b.clone()]))
+    k
+}
+
+priv fn f_commit(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, c: Commit) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let now = wall_ms()
+    let installed: Map<str, Vec<str>> = Map.new()
+    for k in c.known {
+        // Read in this transaction, so `register` cannot come between this and the commit.
+        let all = members(mut d, mut t, sp, k.kind)?
+        for m in all { if !k.consumers.contains(m) { return .Err(.Outdated(m.clone())) } }
+        installed.insert(k.kind.clone(), move all)
+    }
+    let keys: Vec<Vec<u8>> = [at(sp, HEAD, [p.stream.clone()]) for p in c.parts]
+    keys.push(at(sp, RECEIPT, [c.stream.clone(), c.command_id.clone()]))
+    let found = t.get_all(mut d, keys)?
+    if c.receipt is .Some(_) && found[c.parts.len()] is .Some(_) { return .Err(.Conflict) }
+    for i in 0..c.parts.len() { if first_word(found[i], 0) != c.parts[i].expected { return .Err(.Conflict) } }
+    let added = adding(now)
+    for i in 0..c.parts.len() {
+        let p = c.parts[i]
+        // Nothing decided: only the check above matters, or a state that newer code folded again.
+        if p.entries.len() == 0 && (found[i] is .None || first_word(found[i], 1) == p.state_version) { continue }
+        let fresh = if found[i] is .Some(v) { parts_of(v) == 1 } else { true }
+        put_head(mut t, sp, p.stream, Head { version: p.expected + p.entries.len(), state_version: p.state_version, state: p.state.clone() }, fresh)
+        let day = std.u64.MAX
+        for j in 0..p.entries.len() {
+            let x = p.entries[j]
+            put_event(mut t, sp, x, true)
+            if x.meta.at_ms / DAY_MS != day {
+                day = x.meta.at_ms / DAY_MS
+                t.set(day_key(sp, day, p.stream), b"")
+            }
+            for r in p.routes[j] {
+                if installed.get_view(p.kind) is .Some(all) && all.contains(r.consumer) { enqueue(mut t, sp, mut added, r.consumer, r.key, p.stream, x.meta.seq, .New) }
+            }
+        }
+    }
+    if c.receipt is .Some(r) {
+        let v: Vec<u8> = []
+        v.push_u64_le(now)
+        v.append_move(std.bytes.of_str(std.json.encode<Receipt>(r)))
+        put_big(mut t, keys[c.parts.len()], v, true)
+        t.set(aged_key(sp, now, RECEIPT, c.stream, c.command_id), b"")
+    }
+    announce(mut t, sp, added)
+    .Ok(())
+}
+
+/// The first or second number in a stored head: its version or its state's version.
+priv fn first_word(v: Option<Vec<u8>>, i: u64) -> u64 {
+    let .Some(d) = v else { return 0 }
+    let from = 2 + 8 * i
+    take_u64(d, mut from) ?? 0
+}
+
+priv fn f_next_stream(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, kind: str, after: str) -> Result<Option<Recorded>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    // Without the zero byte that ends a name.
+    let base = at(sp, HEAD, ["$kind/"])
+    base.truncate(base.len() - 1)
+    let from = at(sp, HEAD, [after.clone()])
+    let begin = if std.bytes.cmp(from, base) is .Less { base.clone() } else { beyond(from) }
+    let got = t.peek_range(mut d, fdb.Range { begin: move begin, end: fdb.prefix_end(base), limit: 1 })?
+    if got.len() == 0 { return .Ok(.None) }
+    let i = names_at(sp)
+    .Ok(.Some(Recorded { stream: take_name(got[0].key, mut i), version: first_word(.Some(got[0].value.clone()), 0), count: 0 }))
+}

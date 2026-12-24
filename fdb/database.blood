@@ -1,0 +1,332 @@
+/// Finding the processes that serve a key or hand out versions, and asking them.
+namespace fdb
+
+@derive(Copy)
+pub struct Options {
+    /// How long one read, commit or connect may take, with all its retries.
+    pub timeout_ms: u64 = 10_000
+}
+
+priv struct Watched { key: Vec<u8>, value: Option<Vec<u8>>, reply: Option<Uid> }
+
+/// A connection to a cluster. One transaction runs on it at a time.
+pub linear struct Database {
+    priv cluster: Cluster
+    priv options: Options
+    priv wires: Wires
+    priv info: Option<ClientInfo>
+    /// Where keys live, sorted and without overlap. May be out of date; a server that no longer has
+    /// a key says so.
+    priv shards: Vec<Shard>
+    priv watched: Vec<Watched>
+    /// Spreads requests over the processes that can take them.
+    priv round: u64
+}
+
+/// Connects. `cluster` is the text in a cluster file.
+pub fn open(cluster: str, options: Options) -> Database needs { Io } fails { Error } {
+    let parsed = parse_cluster(cluster)?
+    let db = Database { cluster: move parsed, options, wires: Wires.open()?, info: .None, shards: [], watched: [], round: 0 }
+    errdefer db.close()
+    let until = db.deadline()
+    discover(mut db, until)?
+    db
+}
+
+pub fn Database.close(move db: Database) needs { Io } {
+    let Database { wires, .. } = move db
+    wires.close()
+}
+
+fn Database.deadline(db: Database) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + db.options.timeout_ms * MS }
+
+/// Keeps answering the cluster for this long.
+priv fn rest(mut db: Database, ns: u64) needs { Io } fails { Error } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { db.wires.turn(std.num.max(until - std.num.min(until, std.sys.Clock.now()), 1))? }
+}
+
+/// Pauses longer after each attempt, and by chance, so that clients in conflict drift apart.
+fn Database.back_off(mut db: Database, attempt: u64) needs { Io } fails { Error } {
+    let most = std.num.min(10u64 << std.num.min(attempt, 7), 1000) * MS
+    db.round += 1
+    let id = db.wires.fresh()
+    let noise = std.bytes.Bytes.new()
+    noise.push_u64_le(id.a)
+    noise.push_u64_le(std.sys.Clock.now())
+    rest(mut db, most / 4 + xxh3(noise) % most)?
+}
+
+priv fn resolve(c: Coordinator) -> std.sys.SocketAddr needs { Io } fails { Error } {
+    if c.address() is .Some(a) { return a }
+    let found = std.sys.Dns.resolve(c.host) catch { e => fail Error.Unreachable("resolve ${c.host}: ${std.text.show(e)}") }
+    for ip in found { if (Coordinator { host: ip.clone(), port: c.port }).address() is .Some(a) { return a } }
+    fail Error.Unreachable("no address for ${c.host}")
+}
+
+/// Learns the current proxies from the coordinators.
+priv fn discover(mut db: Database, until: u64) needs { Io } fails { Error } {
+    let why = "no coordinator answered"
+    let attempt: u64 = 0
+    db.info = .None
+    while std.sys.Clock.now() < until {
+        for k in 0..db.cluster.coordinators.len() {
+            let c = db.cluster.coordinators[k].clone()
+            try {
+                if ask_coordinator(mut db, c, until)? is .Some(info) {
+                    if info.forward is .Some(to) {
+                        db.cluster = parse_cluster(to)?
+                        break
+                    }
+                    if info.grv.len() > 0 && info.commit.len() > 0 {
+                        db.info = .Some(move info)
+                        return
+                    }
+                    if info.secured { fail Error.Cluster("the cluster only takes TLS connections, which are not supported") }
+                    why = "the cluster is recovering"
+                }
+            } catch {
+                Error.Unreachable(e) => why = e
+                e => fail e
+            }
+        }
+        db.back_off(3 + attempt)?
+        attempt += 1
+    }
+    fail Error.Unreachable(why)
+}
+
+priv fn ask_coordinator(mut db: Database, c: Coordinator, until: u64) -> Option<ClientInfo> needs { Io } fails { Error } {
+    let at = resolve(c)?
+    let reply = db.wires.fresh()
+    // Knowing nothing gets an answer at once instead of when something changes.
+    db.wires.send(well_known(at, OPEN_DATABASE_STREAM), reply, open_database(db.cluster.key, db.cluster.coordinators, Uid { a: 0, b: 0 }, reply))?
+    match db.wires.wait(reply, std.num.min(until, std.sys.Clock.now() + 2000 * MS))? {
+        .Answered(d) => try {
+            match answer(d, CLIENT_INFO)? { .Value(t) => .Some(read_client_info(d, t)?), .Failed(code) => fail Error.Unreachable("coordinator ${at.text()}: ${Error.name(.Code(code))}") }
+        } catch { Malformed { .. } => fail damaged("a coordinator"), e => fail e }
+        .Lost => fail Error.Unreachable("coordinator ${at.text()} closed the connection")
+        .Waiting => { db.wires.forget(reply); fail Error.Unreachable("coordinator ${at.text()} did not answer") }
+    }
+}
+
+priv fn damaged(who: str) -> Error { .Protocol("cannot read the answer of $who") }
+
+/// What came back from a process that others can stand in for.
+priv enum Got { Reply(Vec<u8>), Code(u64), Nothing }
+
+/// One request to a process. `Nothing` when it could not be reached or did not answer.
+priv fn collect(mut db: Database, reply: Uid, until: u64) -> Got needs { Io } fails { Error } {
+    match db.wires.wait(reply, std.num.min(until, std.sys.Clock.now() + DEAD_MS * MS))? {
+        .Answered(d) => .Reply(move d)
+        .Lost => .Nothing
+        .Waiting => { db.wires.forget(reply); .Nothing }
+    }
+}
+
+priv fn pick_grv(mut db: Database, until: u64) -> Endpoint needs { Io } fails { Error } {
+    if db.info.is_none() { discover(mut db, until)? }
+    db.round += 1
+    let .Some(info) = db.info else { fail Error.Unreachable("no proxies") }
+    info.grv[db.round % info.grv.len()]
+}
+
+priv fn pick_commit(mut db: Database, until: u64) -> Endpoint needs { Io } fails { Error } {
+    if db.info.is_none() { discover(mut db, until)? }
+    db.round += 1
+    let .Some(info) = db.info else { fail Error.Unreachable("no proxies") }
+    info.commit[db.round % info.commit.len()]
+}
+
+/// A version at least as new as every commit that finished before this call.
+fn Database.read_version(mut db: Database, until: u64) -> i64 needs { Io } fails { Error } {
+    let attempt: u64 = 0
+    while std.sys.Clock.now() < until {
+        let to = pick_grv(mut db, until)?
+        let reply = db.wires.fresh()
+        let got = try { db.wires.send(to, reply, get_read_version(reply))?; collect(mut db, reply, until)? } catch { Error.Unreachable(_) => Got.Nothing, e => fail e }
+        match got {
+            .Reply(d) => {
+                let result: Result<i64, u64> = try {
+                    match answer(d, READ_VERSION_REPLY)? { .Value(t) => { let (v, locked) = read_read_version(d, t)?; if locked { .Err(1038) } else { .Ok(v) } }, .Failed(code) => .Err(code) }
+                } catch { Malformed { .. } => fail damaged("a proxy") }
+                match result { .Ok(v) => return v, .Err(code) => if code == BROKEN_PROMISE { db.info = .None } else if code != 1037 && code != 1078 && code != 1213 { fail Error.Code(code) } }
+            }
+            .Code(_) | .Nothing => db.info = .None
+        }
+        db.back_off(attempt)?
+        attempt += 1
+    }
+    fail Error.Unreachable("no read version in time")
+}
+
+priv const BROKEN_PROMISE: u64 = 1100
+
+priv fn less(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Less }
+
+/// The cached shard with `key`, or with `last` the one that ends at or after `key` and begins before it.
+priv fn cached(db: Database, key: [u8], last: bool) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = db.shards.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let before = if last { less(db.shards[mid].keys.begin, key) } else { !less(key, db.shards[mid].keys.begin) }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let end = db.shards[lo - 1].keys.end
+    if if last { !less(end, key) } else { less(key, end) } { .Some(lo - 1) } else { .None }
+}
+
+/// Drops what the cache says about `key`, because a server did not agree.
+priv fn forget_shard(mut db: Database, key: [u8], last: bool) { if cached(db, key, last) is .Some(i) { let _ = db.shards.try_remove(i) } }
+
+priv fn remember(mut db: Database, move s: Shard) {
+    db.shards.retain { x => !(less(x.keys.begin, s.keys.end) && less(s.keys.begin, x.keys.end)) }
+    let at: u64 = 0
+    while at < db.shards.len() && less(db.shards[at].keys.begin, s.keys.begin) { at += 1 }
+    db.shards.insert(at, move s) ?? ()
+}
+
+/// The shard with `key` (see `cached`). `ahead` is where a scan will go from there.
+priv fn locate(mut db: Database, key: [u8], last: bool, ahead: Option<Vec<u8>>, until: u64) -> u64 needs { Io } fails { Error } {
+    let attempt: u64 = 0
+    while std.sys.Clock.now() < until {
+        if cached(db, key, last) is .Some(i) { return i }
+        let to = pick_commit(mut db, until)?.stream(LOCATIONS_STREAM)
+        let reply = db.wires.fresh()
+        let body = if last { get_locations(ahead ?? [], .Some(key.to_vec()), 100, true, reply) } else { get_locations(key, ahead.clone(), 100, false, reply) }
+        let got = try { db.wires.send(to, reply, body)?; collect(mut db, reply, until)? } catch { Error.Unreachable(_) => Got.Nothing, e => fail e }
+        if got is .Reply(d) {
+            let result: Result<Vec<Shard>, u64> = try {
+                match answer(d, LOCATIONS_REPLY)? { .Value(t) => .Ok(read_locations(d, t)?), .Failed(code) => .Err(code) }
+            } catch { Malformed { .. } => fail damaged("a proxy") }
+            match move result {
+                .Ok(all) => {
+                    for s in move all { if s.servers.len() > 0 { remember(mut db, move s) } }
+                    if cached(db, key, last) is .Some(i) { return i }
+                }
+                .Err(code) => if code == BROKEN_PROMISE { db.info = .None } else { fail Error.Code(code) }
+            }
+        } else { db.info = .None }
+        db.back_off(attempt)?
+        attempt += 1
+    }
+    fail Error.Unreachable("no storage server found in time")
+}
+
+/// Whether a storage server's error means: ask again, maybe elsewhere.
+priv fn is_passing(code: u64) -> bool { code == 1001 || code == 1006 || code == 1009 || code == 1037 || code == BROKEN_PROMISE }
+
+/// A read under way.
+priv struct Read { at: u64, reply: Uid, sent: bool }
+
+/// The values of `keys` at `version`, all asked for at once.
+fn Database.values(mut db: Database, keys: Vec<Vec<u8>>, version: i64, until: u64) -> Vec<Option<Vec<u8>>> needs { Io } fails { Error } {
+    let out: Vec<Option<Vec<u8>>> = [Option<Vec<u8>>.None for _ in keys]
+    let todo: Vec<u64> = [i for i in 0..keys.len()]
+    let attempt: u64 = 0
+    while todo.len() > 0 {
+        if std.sys.Clock.now() >= until { fail Error.Unreachable("no storage server answered in time") }
+        let reads: Vec<Read> = []
+        for i in todo {
+            let s = locate(mut db, keys[i], false, .None, until)?
+            db.round += 1
+            let to = db.shards[s].servers[db.round % db.shards[s].servers.len()]
+            let reply = db.wires.fresh()
+            let sent = try { db.wires.send(to, reply, get_value(keys[i], version, reply))?; true } catch { Error.Unreachable(_) => false, e => fail e }
+            reads.push(Read { at: i, reply, sent })
+        }
+        todo.clear()
+        let refused: Option<u64> = .None
+        for r in reads {
+            let got = if r.sent { collect(mut db, r.reply, until)? } else { Got.Nothing }
+            let again = true
+            if got is .Reply(d) {
+                let result: Result<Option<Vec<u8>>, u64> = try {
+                    match answer(d, GET_REPLY)? { .Value(t) => if read_error(d, t, 1)? is .Some(code) { .Err(code) } else { .Ok(read_value(d, t)?) }, .Failed(code) => .Err(code) }
+                } catch { Malformed { .. } => fail damaged("a storage server") }
+                match move result { .Ok(v) => { out[r.at] = move v; again = false }, .Err(code) => if !is_passing(code) { refused = .Some(code) } }
+            }
+            if again { forget_shard(mut db, keys[r.at], false); todo.push(r.at) }
+        }
+        // Only now, so that no answer is left without a taker.
+        if refused is .Some(code) { fail Error.Code(code) }
+        if todo.len() > 0 { db.back_off(attempt)?; attempt += 1 }
+    }
+    out
+}
+
+/// Some pairs of a range, from its begin or, with `reverse`, from its end. The flag tells whether
+/// there can be more, and the key is where they start (or end).
+fn Database.page(mut db: Database, r: Bounds, limit: u64, reverse: bool, version: i64, until: u64) -> (Vec<Pair>, Option<Vec<u8>>) needs { Io } fails { Error } {
+    let attempt: u64 = 0
+    let edge = if reverse { r.end.clone() } else { r.begin.clone() }
+    while std.sys.Clock.now() < until {
+        let s = locate(mut db, edge, reverse, .Some(if reverse { r.begin.clone() } else { r.end.clone() }), until)?
+        let begin = if less(r.begin, db.shards[s].keys.begin) { db.shards[s].keys.begin.clone() } else { r.begin.clone() }
+        let end = if less(db.shards[s].keys.end, r.end) { db.shards[s].keys.end.clone() } else { r.end.clone() }
+        db.round += 1
+        let to = db.shards[s].servers[db.round % db.shards[s].servers.len()].stream(RANGE_STREAM)
+        let reply = db.wires.fresh()
+        let most = std.num.min(limit, 100_000).to_i32()
+        let got = try { db.wires.send(to, reply, get_range(begin, end, version, if reverse { -most } else { most }, PAGE_BYTES, reply))?; collect(mut db, reply, until)? } catch { Error.Unreachable(_) => Got.Nothing, e => fail e }
+        if got is .Reply(d) {
+            let result: Result<Page, u64> = try {
+                match answer(d, RANGE_REPLY)? { .Value(t) => if read_error(d, t, 1)? is .Some(code) { .Err(code) } else { .Ok(read_page(d, t)?) }, .Failed(code) => .Err(code) }
+            } catch { Malformed { .. } => fail damaged("a storage server") }
+            match move result {
+                .Ok(p) => {
+                    let Page { pairs, more } = move p
+                    let n = pairs.len()
+                    if more && n > 0 {
+                        let rest = if reverse { pairs[n - 1].key.clone() } else { key_after(pairs[n - 1].key) }
+                        return (move pairs, .Some(move rest))
+                    }
+                    if !more { return (move pairs, if reverse { if less(r.begin, begin) { .Some(begin) } else { .None } } else if less(end, r.end) { .Some(end) } else { .None }) }
+                }
+                .Err(code) => if !is_passing(code) { fail Error.Code(code) }
+            }
+        }
+        forget_shard(mut db, edge, reverse)
+        db.back_off(attempt)?
+        attempt += 1
+    }
+    fail Error.Unreachable("no storage server answered in time")
+}
+
+priv const PAGE_BYTES: i32 = 1_000_000
+
+/// Waits until `key` has another value than when this was last called for it, at most `max_ms`. The
+/// first call for a key returns true at once.
+pub fn Database.changed(mut db: Database, key: [u8], max_ms: u64) -> bool needs { Io } fails { Error } {
+    let until = std.sys.Clock.now() + max_ms * MS
+    let i: u64 = 0
+    while i < db.watched.len() && db.watched[i].key.view_of() != key { i += 1 }
+    let is_new = i == db.watched.len()
+    if is_new { db.watched.push(Watched { key: key.to_vec(), value: .None, reply: .None }) }
+    let attempt: u64 = 0
+    while true {
+        if db.watched[i].reply is .Some(reply) {
+            match db.wires.wait(reply, until)? {
+                .Waiting => return false
+                .Answered(_) | .Lost => db.watched[i].reply = .None
+            }
+        }
+        let most = db.deadline()
+        let version = db.read_version(most)?
+        let now = db.values([key.to_vec()], version, most)?
+        if is_new || now[0] != db.watched[i].value {
+            db.watched[i].value = now[0].clone()
+            return true
+        }
+        let s = locate(mut db, key, false, .None, most)?
+        let to = db.shards[s].servers[db.round % db.shards[s].servers.len()].stream(WATCH_STREAM)
+        let reply = db.wires.fresh()
+        try { db.wires.send(to, reply, watch_value(key, db.watched[i].value.clone(), version, reply))?; db.watched[i].reply = .Some(reply) } catch { Error.Unreachable(_) => {}, e => fail e }
+        if attempt > 0 { db.back_off(attempt)? }
+        attempt += 1
+        if std.sys.Clock.now() >= until { return false }
+    }
+    false
+}

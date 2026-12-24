@@ -1,0 +1,36 @@
+/// The text in a cluster file: `description:id@host:port,host:port`.
+namespace fdb
+
+@derive(Eq, Show)
+struct Coordinator { host: str, port: u16 }
+
+fn Coordinator.address(c: Coordinator) -> Option<std.sys.SocketAddr> {
+    try { .Some(std.sys.SocketAddr.parse_ip(c.host, c.port)?) } catch { std.Malformed { .. } => .None }
+}
+
+@derive(Eq, Show)
+priv struct Cluster { key: str, coordinators: Vec<Coordinator> }
+
+priv fn parse_cluster(text: str) -> Cluster fails { Error } {
+    let line = ""
+    for l in text.lines() { let t = l.trim(); if t != "" && !t.starts_with("#") { line = move t; break } }
+    let at = line.find("@") catch { std.NotFound { .. } => fail Error.Cluster("no @ in the connection string") }
+    let key = line[0..at].clone()
+    if !key.contains(":") { fail Error.Cluster("no description:id before the @") }
+    let coordinators: Vec<Coordinator> = []
+    let hosts = line[at + 1..line.len()].clone()
+    for part in hosts.split(",") {
+        let p = part.trim()
+        if p.ends_with(":tls") { fail Error.Cluster("$p needs TLS, which is not supported") }
+        let colon: u64 = p.len()
+        for i in 0..p.len() { if p.byte(i) == ':' { colon = i } }
+        if colon == p.len() { fail Error.Cluster("no port in $p") }
+        let port = std.num.parse_u64(p[colon + 1..p.len()]) ?? 0
+        if port == 0 || port > 65535 { fail Error.Cluster("bad port in $p") }
+        let host = p[0..colon].clone()
+        if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+        if host == "" { fail Error.Cluster("no host in $p") }
+        coordinators.push(Coordinator { host: move host, port: port.to_u16() })
+    }
+    Cluster { key: move key, coordinators: move coordinators }
+}

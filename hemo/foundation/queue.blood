@@ -1,0 +1,259 @@
+/// Deliveries and the leases on them.
+///
+/// Every consumer has a queue per key, in the order of commits. Commits only add to queues and never
+/// read them, so senders do not get in each other's way.
+namespace hemo
+
+@derive(std.Json)
+priv struct Lease { lease: u64, attempts: u64, claims: u64, ready_ms: u64, error: Option<str> }
+
+/// A delivery in a queue.
+priv struct Item { id: Vec<u8>, change: Change, seq: u64, at_ms: u64, stream: str }
+
+/// The commit it came from and its number there.
+priv const ID_LEN: u64 = 14
+
+priv fn read_item(p: fdb.Pair) -> Item {
+    let v = p.value.view_of()
+    let i: u64 = 1
+    let seq = take_u64(v, mut i) ?? 0
+    let at_ms = take_u64(v, mut i) ?? 0
+    Item { id: p.key.view_of()[p.key.len() - ID_LEN..].to_vec(), change: change_of(v[0]), seq, at_ms, stream: std.text.from_utf8_lossy(v[i..]) }
+}
+
+priv fn with_id(move k: Vec<u8>, id: [u8]) -> Vec<u8> {
+    let out = move k
+    out.append_move(id.to_vec())
+    out
+}
+
+/// Never zero, and different every time.
+priv fn new_lease() -> u64 needs { std.sys.Random } fails { fdb.Error } {
+    let r = std.sys.Random.bytes(8) catch { e => fail fdb.Error.Unreachable("no random bytes: ${std.text.show(e)}") }
+    std.bytes.load_u64_le(r, 0) | 1
+}
+
+/// False while one that is being installed or refilled has this name.
+priv fn is_open(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    for p in t.range(mut d, inside(at(sp, MEMBER, [])))? {
+        let i = names_at(sp)
+        let _ = take_name(p.key, mut i)
+        if take_name(p.key, mut i) == consumer && !json_of<Installation>(p.value, "consumer $consumer")?.ready { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+/// A claim whose events are not all loaded: `packed` has the places of those in packs.
+priv struct Claimed { batch: Batch, packed: Vec<u64> }
+
+priv enum Found { Nothing, This(Claimed), Again }
+
+/// Keys take turns: the search starts after `last`, the key claimed before, and then wraps around.
+/// `lease` is the one to give; when an earlier try gave it already, its answer was lost.
+priv fn f_claim(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str, o: ClaimOptions, last: str, lease: u64) -> Result<Found, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if !(is_open(mut d, mut t, sp, consumer)?)? { return .Ok(.Nothing) }
+    let now = wall_ms()
+    let cleared: u64 = 0
+    let all = inside(at(sp, WAITING, [consumer.clone()]))
+    let turn = beyond(at(sp, WAITING, [consumer.clone(), last.clone()]))
+    for wrapped in [false, true] {
+        let begin = if wrapped { all.begin.clone() } else { turn.clone() }
+        let end = if wrapped { turn.clone() } else { all.end.clone() }
+        while true {
+            let marks = t.peek_range(mut d, fdb.Range { begin: begin.clone(), end: end.clone(), limit: 256 })?
+            if marks.len() == 0 { break }
+            let keys: Vec<str> = []
+            for m in marks {
+                let i = names_at(sp)
+                let _ = take_name(m.key, mut i)
+                keys.push(take_name(m.key, mut i))
+            }
+            let slots = t.peek_all(mut d, [at(sp, SLOT, [consumer.clone(), k.clone()]) for k in keys])?
+            for i in 0..keys.len() {
+                let old = Lease { lease: 0, attempts: 0, claims: o.claims, ready_ms: 0, error: .None }
+                if slots[i] is .Some(v) { old = json_of<Lease>(v, "a lease of $consumer")? }
+                if old.lease == lease { old = Lease { attempts: old.attempts - 1, ready_ms: 0, ..old } }
+                if old.ready_ms > now || old.attempts >= o.claims { continue }
+                let queue = at(sp, QUEUE, [consumer.clone(), keys[i].clone()])
+                if o.wait_ms > 0 && fdb.counter(.Some(marks[i].value.clone())).to_u64() + o.wait_ms > now {
+                    if t.peek_range(mut d, fdb.Range { limit: o.limit, ..inside(queue) })?.len() < o.limit { continue }
+                }
+                let items = [read_item(p) for p in t.peek_range(mut d, fdb.Range { limit: o.limit, bytes: PAGE_BYTES, ..inside(queue) })?]
+                if items.len() == 0 {
+                    // Left behind when its deliveries were dropped. Adding one now makes the commit fail.
+                    t.watch_out(marks[i].key, fdb.key_after(marks[i].key))
+                    t.clear(marks[i].key)
+                    cleared += 1
+                    continue
+                }
+                return .Ok(.This((take_lease(mut d, mut t, sp, consumer, keys[i], old, o, items, now, lease)?)?))
+            }
+            // Many are left when a consumer was closed. Not all in one transaction, which must be short.
+            if cleared > 1000 { return .Ok(.Again) }
+            begin = beyond(marks[marks.len() - 1].key)
+        }
+    }
+    .Ok(.Nothing)
+}
+
+priv fn take_lease(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str, key: str, old: Lease, o: ClaimOptions, items: Vec<Item>, now: u64, lease: u64) -> Result<Claimed, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let keys: Vec<Vec<u8>> = [num(at(sp, EVENT, [x.stream.clone()]), x.seq) for x in items]
+    let texts = get_big(mut d, mut t, keys, false)?
+    let out = Claimed { batch: Batch { consumer: consumer.clone(), key: key.clone(), lease, attempts: old.attempts + 1, items: [] }, packed: [] }
+    for i in 0..items.len() {
+        let x = items[i]
+        let entry = Entry { meta: Meta { stream: x.stream.clone(), seq: x.seq, at_ms: 0, command_id: "", actor: "", root: "" }, event: "" }
+        if x.change != .Removed {
+            if texts[i] is .Some(v) { entry = read_entry(x.stream, x.seq, v)? } else { out.packed.push(i) }
+        }
+        out.batch.items.push(Delivery { id: std.enc.hex_str(x.id), change: x.change, meta: entry.meta.clone(), event: entry.event.clone() })
+    }
+    // Whoever claims the same key at the same time writes this too, and one of the two fails.
+    let slot = at(sp, SLOT, [consumer.clone(), key.clone()])
+    t.watch_out(slot, fdb.key_after(slot))
+    put_lease(mut t, slot, Lease { lease: out.batch.lease, attempts: old.attempts + 1, claims: o.claims, ready_ms: now + o.lease_ms, error: old.error.clone() })
+    .Ok(move out)
+}
+
+priv fn put_lease(mut t: fdb.Transaction, slot: [u8], l: Lease) {
+    // A long reason is cut, so that it always fits.
+    let error: Option<str> = .None
+    if l.error is .Some(why) { error = .Some(if why.len() > 4000 { why[0..why.floor_char_boundary(4000)].clone() } else { why.clone() }) }
+    t.set(slot, std.bytes.of_str(std.json.encode<Lease>(Lease { lease: l.lease, attempts: l.attempts, claims: l.claims, ready_ms: l.ready_ms, error: move error })))
+}
+
+priv fn do_claim(db: fdb.Pool, sp: Space, consumer: str, o: ClaimOptions, last: str) -> Option<Batch> needs { fdb.Io, Archive } fails { StoreError } {
+    let lease = new_lease() ?? fail StoreError.Backend("no random bytes")
+    let c = loop {
+        let found = tx<Found>(db) { mut d, mut t => try f_claim(mut d, mut t, sp, consumer, o, last, lease) }?
+        match move found { .This(c) => break c, .Nothing => return .None, .Again => {} }
+    }
+    if c.packed.len() > 0 {
+        let batch = c.batch.clone()
+        match move (try unpacked(db, sp, c)) {
+            .Ok(b) => return .Some(b)
+            .Err(e) => {
+                // The archive failing is not the event's fault: do not count this as an attempt.
+                tx<()>(db) { mut d, mut t => try f_give_back(mut d, mut t, sp, batch) }?
+                fail e
+            }
+        }
+    }
+    .Some(c.batch)
+}
+
+priv fn unpacked(db: fdb.Pool, sp: Space, c: Claimed) -> Batch needs { fdb.Io, Archive } fails { StoreError } {
+    let out = c.batch.clone()
+    let page: Vec<Entry> = []
+    for i in c.packed {
+        let m = out.items[i].meta.clone()
+        let have = false
+        for x in page { if x.meta.stream == m.stream && x.meta.seq == m.seq { have = true } }
+        // The rest of the slice is likely wanted next.
+        if !have { page = do_history(db, sp, m.stream, m.seq - 1, std.u32.MAX.to_u64(), 100_000)? }
+        let found = false
+        for x in page { if x.meta.stream == m.stream && x.meta.seq == m.seq { out.items[i].meta = x.meta.clone(); out.items[i].event = x.event.clone(); found = true } }
+        if !found { fail StoreError.Corrupt("event ${m.seq} of ${m.stream} is missing") }
+    }
+    out
+}
+
+priv fn f_give_back(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, b: Batch) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if held(mut d, mut t, sp, b)? is .Ok(l) {
+        put_lease(mut t, at(sp, SLOT, [b.consumer.clone(), b.key.clone()]), Lease { attempts: l.attempts - 1, ready_ms: wall_ms() + 1000, ..l })
+    }
+    .Ok(())
+}
+
+/// The lease of a batch, or `Conflict` if somebody else has it now.
+priv fn held(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, b: Batch) -> Result<Lease, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let .Some(v) = t.get(mut d, at(sp, SLOT, [b.consumer.clone(), b.key.clone()]))? else { return .Err(.Conflict) }
+    let l = json_of<Lease>(v, "a lease of ${b.consumer}")?
+    if l.lease == b.lease { .Ok(l) } else { .Err(.Conflict) }
+}
+
+priv fn f_ack(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, b: Batch, from: u64, count: u64, keep_ms: u64) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let old = (held(mut d, mut t, sp, b)?)?
+    let queue = at(sp, QUEUE, [b.consumer.clone(), b.key.clone()])
+    let ids: Vec<Vec<u8>> = []
+    for x in b.items.view_of()[from..from + count] {
+        let .Some(id) = (try { .Some(std.enc.hex_decode_vec(x.id)?) } catch { _ => .None }) else { return .Err(.Invalid("not a delivery: ${x.id}")) }
+        ids.push(move id)
+    }
+    // Some can be gone, when the event they were about was removed.
+    let there = t.get_all(mut d, [with_id(queue.clone(), id) for id in ids])?
+    let gone: Vec<Vec<u8>> = []
+    for i in 0..ids.len() {
+        if there[i] is .None { continue }
+        let m = b.items[from + i].meta
+        drop_delivery(mut t, sp, b.consumer, b.key, m.stream, m.seq, ids[i])
+        gone.push(ids[i].clone())
+    }
+    let next: Option<Item> = .None
+    for p in t.peek_range(mut d, fdb.Range { limit: gone.len() + 1, ..inside(queue) })? {
+        let x = read_item(p)
+        if next is .None && !gone.contains(x.id) { next = .Some(move x) }
+    }
+    let mark = at(sp, WAITING, [b.consumer.clone(), b.key.clone()])
+    let slot = at(sp, SLOT, [b.consumer.clone(), b.key.clone()])
+    if next is .Some(x) { t.set(mark, le(x.at_ms)) } else {
+        // The queue is empty, unless somebody adds to it now: then this fails and looks again.
+        t.watch_out(mark, fdb.key_after(mark))
+        t.clear(mark)
+    }
+    if next is .None && keep_ms == 0 { t.clear(slot) } else { put_lease(mut t, slot, Lease { attempts: 0, ready_ms: wall_ms() + keep_ms, error: .None, ..old }) }
+    .Ok(())
+}
+
+priv fn le(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u64_le(n)
+    v
+}
+
+/// Only for one that is there, or the count is off: the commit fails if somebody else drops it too.
+priv fn drop_delivery(mut t: fdb.Transaction, sp: Space, consumer: str, key: str, stream: str, seq: u64, id: [u8]) {
+    t.clear(with_id(at(sp, QUEUE, [consumer.clone(), key.clone()]), id))
+    let listed = with_id(pending_key(sp, stream, seq, consumer), id)
+    t.watch_out(listed, fdb.key_after(listed))
+    t.clear(listed)
+    t.add(at(sp, COUNT, [consumer.clone()]), -1)
+}
+
+priv fn f_nack(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, b: Batch, why: str, delay_ms: u64) -> Result<(), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let old = (held(mut d, mut t, sp, b)?)?
+    put_lease(mut t, at(sp, SLOT, [b.consumer.clone(), b.key.clone()]), Lease { ready_ms: wall_ms() + delay_ms, error: .Some(why.clone()), ..old })
+    .Ok(())
+}
+
+priv fn f_revive(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str, key: str) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let slot = at(sp, SLOT, [consumer.clone(), key.clone()])
+    let got = t.get_all(mut d, [slot.clone(), at(sp, WAITING, [consumer.clone(), key.clone()])])?
+    let .Some(v) = got[0] else { return .Ok(got[1] is .Some(_)) }
+    put_lease(mut t, slot, Lease { attempts: 0, ready_ms: 0, ..json_of<Lease>(v, "a lease of $consumer")? })
+    t.add(at(sp, BELL, []), 1)
+    .Ok(true)
+}
+
+/// A delivery as it is listed under its stream.
+priv struct Pending { seq: u64, consumer: str, id: Vec<u8>, key: str }
+
+priv fn read_pending(sp: Space, p: fdb.Pair) -> Pending {
+    let i = names_at(sp)
+    let _ = take_name(p.key, mut i)
+    let seq = take_num(p.key, mut i)
+    let consumer = take_name(p.key, mut i)
+    Pending { seq, consumer: move consumer, id: p.key.view_of()[i..].to_vec(), key: std.text.from_utf8_lossy(p.value) }
+}
+
+/// The deliveries of a stream's events from `from` to `upto` that wait for anybody.
+priv fn pending(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, stream: str, from: u64, upto: u64) -> Vec<Pending> needs { fdb.Io } fails { fdb.Error } {
+    let base = at(sp, PENDING, [stream.clone()])
+    [read_pending(sp, p) for p in t.peek_range(mut d, fdb.Range { begin: num(base.clone(), from), end: if upto == std.u64.MAX { beyond(base) } else { num(base.clone(), upto + 1) } })?]
+}
+
+priv fn f_seen(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, consumer: str, stream: str, version: u64) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if !(is_open(mut d, mut t, sp, consumer)?)? { return .Ok(false) }
+    for p in pending(mut d, mut t, sp, stream, 0, version)? { if p.consumer == consumer { return .Ok(false) } }
+    .Ok(true)
+}

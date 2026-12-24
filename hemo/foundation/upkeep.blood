@@ -1,0 +1,249 @@
+/// What is done now and then: moving old events, removing what nobody needs, and measuring.
+namespace hemo
+
+/// Streams that share a pack.
+priv const PACK_STREAMS: u64 = 2000
+
+/// Old events of one stream that can move.
+priv struct Moving {
+    stream: str
+    revision: Option<Vec<u8>>
+    entries: Vec<Entry>
+    /// Days of which nothing is left in the database.
+    days: Vec<u64>
+}
+
+/// The moment that many days ago.
+priv fn before(days: u64) -> u64 needs { std.sys.Clock } {
+    let now = wall_ms()
+    if now / DAY_MS > days { now - days * DAY_MS } else { 0 }
+}
+
+priv fn do_offload(db: fdb.Pool, sp: Space, days: u64) -> u64 needs { fdb.Io, Archive } fails { StoreError } {
+    if !Archive.is_on() { return 0 }
+    sweep(db, sp)?
+    let cutoff = before(days)
+    for _ in 0..MAX_ATTEMPTS {
+        let moving = gather(db, sp, cutoff)?
+        if moving.len() == 0 { return 0 }
+        let p = packing()
+        let count: u64 = 0
+        for m in moving { if m.entries.len() > 0 { p.add(m.stream, m.entries); count += m.entries.len() } }
+        let name = pack_name(true)?
+        if count > 0 { store_pack(db, sp, name, p.finish())? }
+        let moved = tx<bool>(db) { mut d, mut t => try f_move(mut d, mut t, sp, name, p.slices, moving) }?
+        if moved && count > 0 { return count }
+    }
+    fail StoreError.Conflict
+}
+
+/// Streams with events from before `cutoff`, about as many as fit in one pack.
+priv fn gather(db: fdb.Pool, sp: Space, cutoff: u64) -> Vec<Moving> needs { fdb.Io } fails { StoreError } {
+    let out: Vec<Moving> = []
+    let bytes: u64 = 0
+    let seen: Set<str> = Set.new()
+    let begin = at(sp, DAY, [])
+    let end = num(at(sp, DAY, []), cutoff / DAY_MS + 1)
+    while true {
+        let from = begin.clone()
+        let page = tx<Vec<fdb.Pair>>(db) { mut d, mut t => match move (try t.peek_range(mut d, fdb.Range { begin: from.clone(), end: end.clone(), limit: 500 })) { .Ok(p) => .Ok(.Ok(move p)), .Err(e) => .Err(move e) } }?
+        for p in page {
+            let stream = std.text.from_utf8_lossy(p.key.view_of()[names_at(sp) + 8..])
+            if !seen.insert(stream.clone()) { continue }
+            let i = names_at(sp)
+            let day = take_num(p.key, mut i)
+            let m = tx<Moving>(db) { mut d, mut t => try f_old(mut d, mut t, sp, stream, day, cutoff) }?
+            if m.entries.len() == 0 && m.days.len() == 0 { continue }
+            bytes += put_bytes(m.entries)
+            out.push(move m)
+            if bytes >= PACK_BYTES || out.len() >= PACK_STREAMS { return out }
+        }
+        if page.len() < 500 { return out }
+        begin = fdb.key_after(page[499].key)
+    }
+    out
+}
+
+/// The oldest events of a stream, from before `cutoff`, that nobody waits for. `day` is why the
+/// stream is looked at.
+priv fn f_old(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, stream: str, day: u64, cutoff: u64) -> Result<Moving, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let out = Moving { stream: stream.clone(), revision: t.peek_all(mut d, [at(sp, REVISION, [stream.clone()])])?[0].clone(), entries: [], days: [] }
+    let packed = t.peek_range(mut d, fdb.Range { limit: 1, reverse: true, ..inside(at(sp, SEGMENT, [stream.clone()])) })?
+    let last: u64 = 0
+    if packed.len() == 1 { last = read_segment(stream, packed[0])?.upto }
+    let waiting = t.peek_range(mut d, fdb.Range { limit: 1, ..inside(at(sp, PENDING, [stream.clone()])) })?
+    let most = if waiting.len() == 1 { read_pending(sp, waiting[0]).seq - 1 } else { std.u64.MAX - 1 }
+    if most > last && (f_history(mut d, mut t, sp, stream, last, most, 100_000)?)? is .Here(all) {
+        for x in all {
+            if x.meta.at_ms >= cutoff { break }
+            last = x.meta.seq
+            if !out.days.contains(x.meta.at_ms / DAY_MS) { out.days.push(x.meta.at_ms / DAY_MS) }
+            out.entries.push(x.clone())
+        }
+    }
+    if !out.days.contains(day) { out.days.push(day) }
+    // Of the day at which this stopped, there may be more.
+    let base = at(sp, EVENT, [stream.clone()])
+    let next = t.peek_range(mut d, fdb.Range { begin: num(base.clone(), last + 1), end: beyond(base), limit: 1 })?
+    if next.len() == 1 {
+        let i: u64 = 2
+        let stop = (take_u64(next[0].value, mut i) ?? 0) / DAY_MS
+        out.days.retain { x => x < stop }
+    }
+    .Ok(move out)
+}
+
+/// Makes the pack count and removes the events from the database. False if a stream has changed.
+priv fn f_move(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, name: str, slices: Vec<Slice>, moving: Vec<Moving>) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let keys: Vec<Vec<u8>> = [at(sp, REVISION, [m.stream.clone()]) for m in moving]
+    keys.push(at(sp, GARBAGE, [name.clone()]))
+    let now = t.get_all(mut d, keys)?
+    for i in 0..moving.len() { if now[i] != moving[i].revision { return .Ok(false) } }
+    if slices.len() > 0 && !is_alive(now[moving.len()]) { return .Ok(false) }
+    for m in moving {
+        if m.entries.len() > 0 {
+            let base = at(sp, EVENT, [m.stream.clone()])
+            t.clear_range(num(base.clone(), m.entries[0].meta.seq), beyond(num(base.clone(), m.entries[m.entries.len() - 1].meta.seq)))
+        }
+        for day in m.days {
+            // Somebody may be adding an event of that day.
+            t.watch_out(day_key(sp, day, m.stream), fdb.key_after(day_key(sp, day, m.stream)))
+            t.clear(day_key(sp, day, m.stream))
+        }
+        t.add(at(sp, REVISION, [m.stream.clone()]), 1)
+    }
+    for s in slices { t.set(segment_key(sp, s.stream, s.upto), segment_value(segment_of(name, s))) }
+    t.clear(at(sp, GARBAGE, [name.clone()]))
+    .Ok(true)
+}
+
+/// Removes up to about this many each time.
+priv const PRUNED: u64 = 5000
+
+priv fn do_prune(db: fdb.Pool, sp: Space, days: u64) -> u64 needs { fdb.Io, Archive } fails { StoreError } {
+    sweep(db, sp)?
+    finish_jobs(db, sp, .None)?
+    let cutoff = before(days)
+    // A waiting delivery can still repeat any command its policy sent since the event was recorded.
+    let marks = inside(at(sp, WAITING, []))
+    let begin = marks.begin.clone()
+    while true {
+        let from = begin.clone()
+        let page = tx<Vec<fdb.Pair>>(db) { mut d, mut t => match move (try t.peek_range(mut d, fdb.Range { begin: from.clone(), end: marks.end.clone(), limit: 10_000 })) { .Ok(p) => .Ok(.Ok(move p)), .Err(e) => .Err(move e) } }?
+        for m in page { cutoff = std.num.min(cutoff, fdb.counter(.Some(m.value.clone())).to_u64()) }
+        if page.len() < 10_000 { break }
+        begin = fdb.key_after(page[page.len() - 1].key)
+    }
+    let removed: u64 = 0
+    let begin = at(sp, AGED, [])
+    let end = num(at(sp, AGED, []), cutoff)
+    while removed < PRUNED && begin.len() > 0 {
+        let from = begin.clone()
+        let (n, next) = tx<(u64, Vec<u8>)>(db) { mut d, mut t => try f_prune(mut d, mut t, sp, from, end) }?
+        removed += n
+        begin = move next
+    }
+    removed
+}
+
+/// How many it removed, and where to go on; nothing at the end.
+priv fn f_prune(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, begin: Vec<u8>, end: Vec<u8>) -> Result<(u64, Vec<u8>), StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let page = t.peek_range(mut d, fdb.Range { begin: begin.clone(), end: end.clone(), limit: 500 })?
+    let old: Vec<(u64, bool, str, str)> = []
+    let keys: Vec<Vec<u8>> = []
+    let armed: Vec<Vec<u8>> = []
+    for p in page {
+        let i = names_at(sp)
+        let ms = take_num(p.key, mut i)
+        let is_receipt = p.key[i] == RECEIPT
+        i += 1
+        let a = take_name(p.key, mut i)
+        let b = take_name(p.key, mut i)
+        keys.push(at(sp, if is_receipt { RECEIPT } else { TIMER }, [a.clone(), b.clone()]))
+        // The command of a timer is `id@due_ms`, and goes to its kind.
+        let kind = a[0..a.find("/") ?? a.len()].clone()
+        let id = b[0..b.rfind("@") ?? b.len()].clone()
+        armed.push(alarm_key(sp, kind, id))
+        old.push((ms, is_receipt, move a, move b))
+    }
+    let found = get_big(mut d, mut t, keys, true)?
+    let timers = get_big(mut d, mut t, armed, true)?
+    let n: u64 = 0
+    for i in 0..page.len() {
+        let (ms, is_receipt, a, b) = old[i].clone()
+        let is_it = false
+        if found[i] is .Some(v) {
+            if is_receipt {
+                let from: u64 = 0
+                is_it = take_u64(v, mut from) == .Some(ms)
+                if timers[i] is .Some(w) {
+                    let x = json_of<Alarm>(w, "a timer for $a")?
+                    // It can be sent again.
+                    if x.done_ms is .None && b.ends_with("@${x.due_ms}") { continue }
+                }
+            } else { is_it = json_of<Alarm>(v, "timer $b of $a")?.done_ms == .Some(ms) }
+        }
+        if is_it { t.clear_range(keys[i], beyond(keys[i])); n += 1 }
+        t.clear(page[i].key)
+    }
+    .Ok((n, if page.len() < 500 { [] } else { fdb.key_after(page[499].key) }))
+}
+
+/// Of so many keys at most, the oldest is looked for.
+priv const LOOKED_AT: u64 = 20_000
+
+priv fn f_status(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space) -> Result<Vec<Lag>, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    let now = wall_ms()
+    let out: Vec<Lag> = []
+    for p in t.peek_range(mut d, inside(at(sp, MEMBER, [])))? {
+        let i = names_at(sp)
+        let _ = take_name(p.key, mut i)
+        let name = take_name(p.key, mut i)
+        let ready = json_of<Installation>(p.value, "consumer $name")?.ready
+        let is_known = false
+        for x in mut out { if x.name == name { is_known = true; x.ready = x.ready && ready } }
+        if is_known { continue }
+        let count = fdb.counter(t.peek_all(mut d, [at(sp, COUNT, [name.clone()])])?[0].clone())
+        let lag = Lag { name: name.clone(), ready, waiting: if count > 0 { count.to_u64() } else { 0 }, parked: 0, oldest_s: 0, error: .None }
+        let oldest = now
+        if count > 0 { for m in t.peek_range(mut d, fdb.Range { limit: LOOKED_AT, ..inside(at(sp, WAITING, [name.clone()])) })? { oldest = std.num.min(oldest, fdb.counter(.Some(m.value.clone())).to_u64()) } }
+        lag.oldest_s = (now - oldest) / 1000
+        for s in t.peek_range(mut d, inside(at(sp, SLOT, [name.clone()])))? {
+            let l = json_of<Lease>(s.value, "a lease of $name")?
+            if l.error is .None && l.attempts < l.claims { continue }
+            let i = names_at(sp)
+            let _ = take_name(s.key, mut i)
+            let key = take_name(s.key, mut i)
+            // Nothing may be left, when its events were removed.
+            if t.peek_range(mut d, fdb.Range { limit: 1, ..inside(at(sp, QUEUE, [name.clone(), move key])) })?.len() == 0 { continue }
+            if l.attempts >= l.claims && l.ready_ms <= now { lag.parked += 1 }
+            if l.error is .Some(_) { lag.error = l.error.clone() }
+        }
+        out.push(move lag)
+    }
+    let all = inside(at(sp, DUE, []))
+    let begin = all.begin.clone()
+    while true {
+        let first = t.peek_range(mut d, fdb.Range { begin: begin.clone(), end: all.end.clone(), limit: 1 })?
+        if first.len() == 0 { break }
+        let i = names_at(sp)
+        let kind = take_name(first[0].key, mut i)
+        let base = at(sp, DUE, [kind.clone()])
+        let lag = Lag { name: "timers:$kind", ready: true, waiting: 0, parked: 0, oldest_s: 0, error: .None }
+        let due = t.peek_range(mut d, fdb.Range { begin: base.clone(), end: num(base.clone(), now + 1), limit: LOOKED_AT })?
+        for p in due {
+            let i = base.len()
+            lag.oldest_s = std.num.max(lag.oldest_s, (now - take_num(p.key, mut i)) / 1000)
+            let id = std.text.from_utf8_lossy(p.key.view_of()[base.len() + 8..])
+            lag.waiting += 1
+            if (read_alarm(mut d, mut t, sp, kind, id)?)? is .Some(a) {
+                if a.attempts >= a.claims { lag.parked += 1 }
+                if a.error is .Some(_) { lag.error = a.error.clone() }
+            }
+        }
+        if lag.waiting > 0 { out.push(move lag) }
+        begin = beyond(base)
+    }
+    out.sort_by { x, y => x.name.cmp(y.name) }
+    .Ok(move out)
+}

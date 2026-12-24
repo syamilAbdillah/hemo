@@ -1,0 +1,202 @@
+/// Packs: old events of many streams in one compressed object, so that small streams do not each cost a
+/// request. A pack is never changed; to change events in it, a new one takes its place.
+namespace hemo
+
+/// Where some events of a stream are: `len` bytes of `pack` at `at`.
+@derive(Eq)
+priv struct Segment { pack: str, from: u64, upto: u64, at: u64, len: u64, sum: u64 }
+
+/// What a pack says about itself, at its end.
+@derive(std.Json)
+struct Slice { stream: str, from: u64, upto: u64, at: u64, len: u64, sum: u64 }
+
+priv const PACK_END: str = "HEMOPACK1"
+/// Events compressed together. Reading one reads them all.
+priv const SLICE_BYTES: u64 = 1_000_000
+/// Uncompressed. A changed event costs reading and writing a whole pack.
+priv const PACK_BYTES: u64 = 4_000_000
+priv const INFLATED_MOST: u64 = 268435456
+
+/// A pack being made.
+struct Packing { body: Vec<u8>, slices: Vec<Slice> }
+
+priv fn packing() -> Packing { Packing { body: [], slices: [] } }
+
+/// Adds events of one stream, oldest first.
+fn Packing.add(mut p: Packing, stream: str, entries: Vec<Entry>) {
+    let raw: Vec<u8> = []
+    let first: u64 = 0
+    for i in 0..entries.len() {
+        raw.push_u64_le(entries[i].meta.seq)
+        put_entry(mut raw, entries[i])
+        if raw.len() < SLICE_BYTES && i + 1 < entries.len() { continue }
+        let small = std.compress.deflate.deflate(raw)
+        let slice = Slice { stream: stream.clone(), from: entries[first].meta.seq, upto: entries[i].meta.seq, at: 0, len: small.len(), sum: std.hash.xxh64(small, 0) }
+        p.keep(slice, small)
+        raw = []
+        first = i + 1
+    }
+}
+
+/// Adds a slice as it is.
+fn Packing.keep(mut p: Packing, s: Slice, bytes: [u8]) {
+    p.slices.push(Slice { at: p.body.len(), ..s.clone() })
+    p.body.append_move(bytes.to_vec())
+}
+
+fn Packing.finish(p: Packing) -> Vec<u8> {
+    let out = p.body.clone()
+    let table = std.compress.deflate.deflate(std.bytes.of_str(std.json.encode<Vec<Slice>>(p.slices)))
+    let len = table.len()
+    out.append_move(move table)
+    out.push_u32_le(len.to_u32())
+    out.append_move(std.bytes.of_str(PACK_END))
+    out
+}
+
+priv fn segment_of(pack: str, s: Slice) -> Segment { Segment { pack: pack.clone(), from: s.from, upto: s.upto, at: s.at, len: s.len, sum: s.sum } }
+
+priv fn segment_key(sp: Space, stream: str, upto: u64) -> Vec<u8> { num(at(sp, SEGMENT, [stream.clone()]), upto) }
+
+/// Short, as an event that is in a pack should not cost more than one that is not.
+priv fn segment_value(s: Segment) -> Vec<u8> {
+    let v: Vec<u8> = [if s.pack.starts_with(IN_DATABASE) { 1 } else { 0 }]
+    v.push_u64_le(s.from)
+    v.push_u32_le(s.at.to_u32())
+    v.push_u32_le(s.len.to_u32())
+    v.push_u64_le(s.sum)
+    v.append_move(try { std.enc.hex_decode_vec(s.pack[s.pack.len() - 32..])? } catch { _ => [] })
+    v
+}
+
+priv fn read_segment(stream: str, p: fdb.Pair) -> Result<Segment, StoreError> {
+    let v = p.value.view_of()
+    if v.len() != 41 { return damaged("where the events of $stream are") }
+    let i = p.key.len() - 8
+    let id = std.enc.hex_str(v[25..])
+    .Ok(Segment {
+        pack: if v[0] == 1 { "$IN_DATABASE$id" } else { "packs/${id[0..2]}/$id" }
+        from: std.bytes.load_u64_le(v, 1)
+        upto: take_num(p.key, mut i)
+        at: std.bytes.load_u32_le(v, 9).to_u64()
+        len: std.bytes.load_u32_le(v, 13).to_u64()
+        sum: std.bytes.load_u64_le(v, 17)
+    })
+}
+
+priv fn inflated(d: [u8]) -> Option<Vec<u8>> { try { .Some(std.compress.deflate.inflate(d, std.compress.deflate.Options { max_out: INFLATED_MOST })?) } catch { _ => .None } }
+
+/// The table of a whole pack.
+priv fn slices_of(d: [u8]) -> Option<Vec<Slice>> {
+    let tail = PACK_END.len() + 4
+    if d.len() < tail || std.text.from_utf8_lossy(d[d.len() - PACK_END.len()..]) != PACK_END { return .None }
+    let len = std.bytes.load_u32_le(d, d.len() - tail).to_u64()
+    if len > d.len() - tail { return .None }
+    let table = inflated(d[d.len() - tail - len..d.len() - tail])?
+    try { .Some(std.json.decode<Vec<Slice>>(std.text.from_utf8_lossy(table))?) } catch { _ => .None }
+}
+
+/// The events in one slice.
+priv fn unpack(stream: str, d: [u8], sum: u64) -> Option<Vec<Entry>> {
+    if std.hash.xxh64(d, 0) != sum { return .None }
+    let raw = inflated(d)?
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let seq = take_u64(raw, mut at)?
+        out.push(take_entry(stream, seq, raw, mut at)?)
+    }
+    .Some(out)
+}
+
+priv const IN_DATABASE: str = "db/"
+
+/// Names a pack that does not exist yet. Without an archive, packs are kept in the database: that is how
+/// a rewrite can be larger than one transaction.
+priv fn pack_name(archived: bool) -> str needs { std.sys.Random } fails { StoreError } {
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail StoreError.Backend("no random bytes"))
+    if archived { "packs/${id[0..2]}/$id" } else { "$IN_DATABASE$id" }
+}
+
+/// Stores a pack. It is garbage, and removed an hour later, until something points at it.
+priv fn store_pack(db: fdb.Pool, sp: Space, name: str, bytes: [u8]) needs { fdb.Io, Archive } fails { StoreError } {
+    let due = wall_ms() + 3_600_000
+    tx<()>(db) { mut _d, mut t => { set_garbage(mut t, sp, name, due); .Ok(.Ok(())) } }?
+    if !name.starts_with(IN_DATABASE) { Archive.put(name, bytes)?; return }
+    let from: u64 = 0
+    let part: u64 = 0
+    while from < bytes.len() {
+        let (a, n) = (from, part)
+        tx<()>(db) { mut _d, mut t =>
+            for i in 0..50 {
+                let x = a + i * PART
+                if x < bytes.len() { t.set(num(at(sp, BLOB, [name.clone()]), n + i), bytes[x..std.num.min(bytes.len(), x + PART)]) }
+            }
+            .Ok(.Ok(()))
+        }?
+        from += 50 * PART
+        part += 50
+    }
+}
+
+/// With `due_ms` 0 it is dead: nothing may point at it any more, and it can go at once.
+priv fn set_garbage(mut t: fdb.Transaction, sp: Space, name: str, due_ms: u64) { t.set(at(sp, GARBAGE, [name.clone()]), le(due_ms)) }
+
+/// Whether a new pack can still be used. The commit that does so must read this.
+priv fn is_alive(garbage: Option<Vec<u8>>) -> bool { fdb.counter(garbage) != 0 }
+
+/// Reads from a pack; all of it when `len` is 0. `None` when it is gone.
+priv fn read_pack(db: fdb.Pool, sp: Space, name: str, from: u64, len: u64) -> Option<Vec<u8>> needs { fdb.Io, Archive } fails { StoreError } {
+    if !name.starts_with(IN_DATABASE) { return Archive.get(name, from, len)? }
+    let base = at(sp, BLOB, [name.clone()])
+    let first = from / PART
+    let range = fdb.Range { begin: num(base.clone(), first), end: if len == 0 { beyond(base) } else { num(base.clone(), (from + len + PART - 1) / PART) } }
+    let parts = tx<Vec<fdb.Pair>>(db) { mut d, mut t => match move (try t.peek_range(mut d, range)) { .Ok(p) => .Ok(.Ok(move p)), .Err(e) => .Err(move e) } }?
+    if parts.len() == 0 { return .None }
+    let all: Vec<u8> = []
+    for p in parts { all.append_copy(p.value) }
+    if len == 0 { return .Some(all) }
+    let skip = from - first * PART
+    if all.len() < skip + len { return .None }
+    .Some(all.view_of()[skip..skip + len].to_vec())
+}
+
+/// Deletes packs that nothing points at any more.
+priv fn sweep(db: fdb.Pool, sp: Space) needs { fdb.Io, Archive } fails { StoreError } {
+    let all = inside(at(sp, GARBAGE, []))
+    let begin = all.begin.clone()
+    while true {
+        let from = begin.clone()
+        let found = tx<Vec<fdb.Pair>>(db) { mut d, mut t => match move (try t.peek_range(mut d, fdb.Range { begin: from.clone(), end: all.end.clone(), limit: 1000 })) { .Ok(p) => .Ok(.Ok(move p)), .Err(e) => .Err(move e) } }?
+        let now = wall_ms()
+        for g in found {
+            if fdb.counter(.Some(g.value.clone())).to_u64() > now { continue }
+            let i = names_at(sp)
+            let name = take_name(g.key, mut i)
+            // Dead first, so that nobody can start to use it while it is being deleted.
+            let is_dead = tx<bool>(db) { mut d, mut t => try f_kill(mut d, mut t, sp, name) }?
+            if !is_dead { continue }
+            if !name.starts_with(IN_DATABASE) { Archive.remove(name)? }
+            tx<()>(db) { mut _d, mut t =>
+                t.clear_range(at(sp, BLOB, [name.clone()]), beyond(at(sp, BLOB, [name.clone()])))
+                t.clear(g.key)
+                .Ok(.Ok(()))
+            }?
+        }
+        if found.len() < 1000 { break }
+        begin = fdb.key_after(found[999].key)
+    }
+}
+
+/// False when it is in use after all.
+priv fn f_kill(mut d: fdb.Database, mut t: fdb.Transaction, sp: Space, name: str) -> Result<bool, StoreError> needs { fdb.Io } fails { fdb.Error } {
+    if t.get(mut d, at(sp, GARBAGE, [name.clone()]))? is .None { return .Ok(false) }
+    set_garbage(mut t, sp, name, 0)
+    .Ok(true)
+}
+
+/// The events of a segment, or `None` if its pack is gone because another took its place.
+priv fn load_segment(db: fdb.Pool, sp: Space, stream: str, s: Segment) -> Option<Vec<Entry>> needs { fdb.Io, Archive } fails { StoreError } {
+    let bytes = read_pack(db, sp, s.pack, s.at, s.len)? ?? return .None
+    .Some(unpack(stream, bytes, s.sum) ?? fail StoreError.Corrupt("cannot read events ${s.from} to ${s.upto} of $stream in ${s.pack}"))
+}
