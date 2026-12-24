@@ -1,4 +1,4 @@
-/// Event-sourced aggregates, views, policies and sagas on Postgres.
+/// Event-sourced aggregates, policies and sagas on Postgres, and their events delivered at least once.
 Package {
     name: "hemo"
     version: "0.1.0"

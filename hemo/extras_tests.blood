@@ -28,19 +28,9 @@ test "sealed text opens until its subject is shredded" {
 @derive(Copy)
 priv struct Chat {}
 
-@derive(Copy)
-priv struct Lengths {}
-
-impl View<u64, str> for Lengths {
-    fn name(_v: Self) -> str { "lengths" }
-    fn initial(_v: Self) -> u64 { 0 }
-    fn keys(_v: Self, _e: str, m: Meta) -> Vec<str> { [m.id()] }
-    fn evolve(_v: Self, s: u64, e: str, _m: Meta) -> u64 { s + e.len() }
-}
-
 impl Logs<str> for Chat {
     fn name(_l: Self) -> str { "chat" }
-    fn wire(_l: Self, mut w: Wire<Append<str>, str>) { w.view(Lengths {}) }
+    fn wire(_l: Self, mut w: Wire<Append<str>, str>) { w.tap("readers", .Beginning) }
 }
 
 const CHAT: Of<Log<Chat>, LogState, Append<str>, str, NoRejection> = Of<Log<Chat>, LogState, Append<str>, str, NoRejection> { it: Log<Chat> { it: Chat {} } }
@@ -50,7 +40,7 @@ priv struct Chats {}
 
 impl Model for Chats { fn parts(_m: Self, mut p: Parts) { p.aggregate(CHAT) } }
 
-test "a log appends in order, once per id, and feeds views" {
+test "a log appends in order, once per id, and feeds taps" {
     provide { std.sys.Clock.Test, EventStore.Memory } {
         let _ = install(Chats {})?
         assert send(CHAT, "1", Append { id: "room", items: ["hi", "there"] }) is .Ok(r) && r.version() == 2
@@ -61,8 +51,7 @@ test "a log appends in order, once per id, and feeds views" {
         assert send(CHAT, "4", Append { id: "slash", items: ["\\u0000"] }) is .Ok(_)
         let got = events(CHAT, "room", 1)?
         assert got.len() == 2 && got[0].event == "there" && got[1].event == "bye"
-        drain(Chats {})?
-        assert read(Lengths {}, "room")? is .Some(x) && x.state == 10
+        assert std.text.join(heard("readers")?, " ") == "1=\"hi\"/New 2=\"there\"/New 3=\"bye\"/New 1=\"\\\\u0000\"/New"
         assert state(CHAT, "room")?.state.count == 3
     }
 }
@@ -75,17 +64,17 @@ test "what is done is counted, and traced to the command that started it" {
             let _ = install(Chats {})?
             let _ = send(CHAT, "1", Append { id: "room", items: ["hi", "there"] })
             let _ = send(CHAT, "1", Append { id: "room", items: ["hi", "there"] })
-            drain(Chats {})?
+            let _ = heard("readers")?
             let text = metrics()?
             assert text.contains("hemo_duration_seconds_count{what=\"command\",name=\"chat\",outcome=\"repeated\"} 1")
             assert text.contains("hemo_duration_seconds_count{what=\"command\",name=\"chat\",outcome=\"ok\"} 1")
             assert text.contains("hemo_events_total{what=\"command\",name=\"chat\",outcome=\"ok\"} 2")
-            assert text.contains("hemo_events_total{what=\"view\",name=\"lengths\",outcome=\"ok\"} 2")
-            assert text.contains("hemo_waiting{name=\"lengths\"} 0")
+            assert text.contains("hemo_events_total{what=\"tap\",name=\"readers\",outcome=\"ok\"} 2")
+            assert text.contains("hemo_waiting{name=\"readers\"} 0")
         }
         let lines = std.sys.Fs.read_text(path)?.split("\n")
         std.sys.Fs.remove(path)?
-        assert lines.len() == 4 && lines[0].contains("\"name\":\"command chat\"") && lines[2].contains("\"name\":\"view lengths\"")
+        assert lines.len() == 4 && lines[0].contains("\"name\":\"command chat\"") && lines[2].contains("\"name\":\"tap readers\"")
         let trace = lines[0].split("\"traceId\":\"")[1][0..32].clone()
         assert lines[2].contains(trace)
     }

@@ -1,0 +1,144 @@
+/// A projection: money in, money out and the number of movements of each account. Hemo only delivers
+/// the events. The table is the program's own, here in Postgres, and could be in any other database.
+///
+/// An event can come more than once, also from a worker that was thought dead. So each row keeps the
+/// number of the last event in it, and the write itself skips what is not newer.
+namespace account
+
+/// The tap that feeds it.
+pub const SUMMARIES: str = "summaries"
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Summary { pub total_in: u64, pub total_out: u64, pub movements: u64 }
+
+const NOTHING: Summary = Summary { total_in: 0, total_out: 0, movements: 0 }
+
+@derive(Eq, Show)
+pub struct TableError { pub why: str }
+
+pub service SummaryTable {
+    /// Adds `s` to an account's row, unless event `seq` or a later one is in it already.
+    fn add(id: str, seq: u64, s: Summary) -> () fails { TableError };
+    /// Puts `s`, which stands for everything up to `seq`, in place of the row, unless that is newer.
+    fn put(id: str, seq: u64, s: Summary) -> () fails { TableError };
+    fn get(id: str) -> Option<Summary> fails { TableError };
+    /// Over all accounts.
+    fn total() -> Summary fails { TableError };
+}
+
+/// For `hemo.consume`.
+pub fn summarize(d: hemo.Delivery) -> Result<(), str> needs { hemo.EventStore, SummaryTable } {
+    let done = match d.change {
+        .New | .Replayed => {
+            let e = std.json.decode<Event>(d.event) ?? return .Err("the event does not decode")
+            try SummaryTable.add(d.meta.id(), d.meta.seq, movement(e))
+        }
+        // History changed below what is in the row, so work the row out again.
+        .Rewritten | .Removed => {
+            let (version, all) = match move (try hemo.whole_history(ACCOUNT, d.meta.id())) { .Ok(x) => move x, .Err(e) => return .Err(std.text.show(e)) }
+            let s = NOTHING
+            for x in all { s = plus(s, movement(x.event)) }
+            try SummaryTable.put(d.meta.id(), version, s)
+        }
+    }
+    match done { .Ok(_) => .Ok(()), .Err(e) => .Err(e.why.clone()) }
+}
+
+priv fn movement(e: Event) -> Summary {
+    match e {
+        .Opened(_) | .ClosedUnfunded => NOTHING,
+        .Deposited(n) | .Refunded(n) => Summary { total_in: n, total_out: 0, movements: 1 },
+        .Received { amount, .. } => Summary { total_in: amount, total_out: 0, movements: 1 },
+        .Withdrew(n) => Summary { total_in: 0, total_out: n, movements: 1 },
+        .Sent { amount, .. } => Summary { total_in: 0, total_out: amount, movements: 1 },
+    }
+}
+
+priv fn plus(a: Summary, b: Summary) -> Summary {
+    Summary { total_in: a.total_in + b.total_in, total_out: a.total_out + b.total_out, movements: a.movements + b.movements }
+}
+
+/// For tests.
+pub layer SummaryTable.Memory: SummaryTable {
+    let all: Shared<Mutex<Map<str, (u64, Summary)>>> = Shared.new_mutex<Map<str, (u64, Summary)>>(Map.new())
+    fn add(id: str, seq: u64, s: Summary) -> () {
+        all.with_mutex { mut m =>
+            let old = m.get_cloned(id) ?? (0u64, NOTHING)
+            if old.0 < seq { let _ = m.insert(id.clone(), (seq, plus(old.1, s))) }
+        }
+    }
+    fn put(id: str, seq: u64, s: Summary) -> () {
+        all.with_mutex { mut m => if (m.get_cloned(id) ?? (0u64, NOTHING)).0 <= seq { let _ = m.insert(id.clone(), (seq, s)) } }
+    }
+    fn get(id: str) -> Option<Summary> { all.with_mutex { mut m => match m.get_cloned(id) { .Some(x) => .Some(x.1), .None => .None } } }
+    fn total() -> Summary {
+        all.with_mutex { mut m =>
+            let sum = NOTHING
+            for x in m.values_view() { sum = plus(sum, x.1) }
+            sum
+        }
+    }
+}
+
+const TABLE: str = """
+    CREATE SCHEMA IF NOT EXISTS bank;
+    CREATE TABLE IF NOT EXISTS bank.summaries (
+        id text PRIMARY KEY, seq bigint NOT NULL,
+        total_in bigint NOT NULL, total_out bigint NOT NULL, movements bigint NOT NULL);
+    """
+
+pub fn create_table(config: pg.Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let c = pg.connect(config)?
+    defer pg.Conn.close(move c)
+    let _ = c.simple_query(TABLE)?
+}
+
+priv fn n(x: u64) -> pg.Param { pg.Param.text("$x") }
+
+priv fn write(mut c: pg.Conn, sql: str, id: str, seq: u64, s: Summary) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _ = c.exec(sql, [pg.Param.text(id), n(seq), n(s.total_in), n(s.total_out), n(s.movements)], std.hash.fnv1a(std.bytes.of_str(sql)), .Auto)?
+}
+
+const ADD: str = """
+    INSERT INTO bank.summaries AS s (id, seq, total_in, total_out, movements) VALUES ($$1, $$2::bigint, $$3::bigint, $$4::bigint, $$5::bigint)
+    ON CONFLICT (id) DO UPDATE SET seq = EXCLUDED.seq, total_in = s.total_in + EXCLUDED.total_in, total_out = s.total_out + EXCLUDED.total_out, movements = s.movements + EXCLUDED.movements
+    WHERE s.seq < EXCLUDED.seq
+    """
+
+const PUT: str = """
+    INSERT INTO bank.summaries AS s (id, seq, total_in, total_out, movements) VALUES ($$1, $$2::bigint, $$3::bigint, $$4::bigint, $$5::bigint)
+    ON CONFLICT (id) DO UPDATE SET seq = EXCLUDED.seq, total_in = EXCLUDED.total_in, total_out = EXCLUDED.total_out, movements = EXCLUDED.movements
+    WHERE s.seq <= EXCLUDED.seq
+    """
+
+priv fn select(mut c: pg.Conn, sql: str, params: Vec<pg.Param>) -> Option<Summary> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let got = c.query(sql, params, std.hash.fnv1a(std.bytes.of_str(sql)), .Auto)?
+    if got.rows.len() == 0 { return .None }
+    let row = got.rows[0]
+    .Some(Summary { total_in: number(row[0])?, total_out: number(row[1])?, movements: number(row[2])? })
+}
+
+priv fn number(cell: Option<Vec<u8>>) -> u64 fails { pg.Error } {
+    std.num.parse_u64(match cell { .Some(b) => std.text.from_utf8_lossy(b), .None => "" }) ?? fail pg.Error.Codec("unexpected value in bank.summaries")
+}
+
+priv fn answered<T>(move r: Result<T, pg.Error>) -> T fails { TableError } {
+    match move r { .Ok(v) => v, .Err(e) => fail TableError { why: std.text.show(e) } }
+}
+
+priv fn opened(config: pg.Config) -> Shared<Mutex<pg.Conn>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } { Shared.new_mutex<pg.Conn>(pg.connect(config)?) }
+
+priv fn closed(move db: Shared<Mutex<pg.Conn>>) needs { std.sys.Net, std.sys.Poll } { Shared.release_mutex_with(move db) { move c => pg.Conn.close(move c) } }
+
+pub layer SummaryTable.Postgres(config: pg.Config): SummaryTable needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error } {
+    let db: Shared<Mutex<pg.Conn>> = opened(config)?
+    defer closed(move db)
+    fn add(id: str, seq: u64, s: Summary) -> () fails { TableError } { answered<()>(db.with_mutex { mut c => try write(mut c, ADD, id, seq, s) })? }
+    fn put(id: str, seq: u64, s: Summary) -> () fails { TableError } { answered<()>(db.with_mutex { mut c => try write(mut c, PUT, id, seq, s) })? }
+    fn get(id: str) -> Option<Summary> fails { TableError } {
+        answered<Option<Summary>>(db.with_mutex { mut c => try select(mut c, "SELECT total_in, total_out, movements FROM bank.summaries WHERE id = $$1", [pg.Param.text(id)]) })?
+    }
+    fn total() -> Summary fails { TableError } {
+        answered<Option<Summary>>(db.with_mutex { mut c => try select(mut c, "SELECT coalesce(sum(total_in), 0), coalesce(sum(total_out), 0), coalesce(sum(movements), 0) FROM bank.summaries", []) })? ?? NOTHING
+    }
+}

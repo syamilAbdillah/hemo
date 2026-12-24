@@ -1,7 +1,10 @@
 # Hemo
 
-Event-sourced aggregates, views and policies for Blood, on Postgres. Inspired by
+Event-sourced aggregates and policies for Blood, on Postgres. Inspired by
 [Alchemy Domain](https://alchemy.run/domain/), without Durable Objects.
+
+Hemo stores events and delivers each of them, at least once, to everyone who asked for it. Read models
+are yours: in Postgres, DynamoDB, a CSV file or whatever suits the question.
 
 Two packages to install:
 
@@ -10,8 +13,8 @@ Two packages to install:
 
 And one to read, `examples/bank/`:
 
-- `account/`: an aggregate, views, policies, a query, a compaction and a cross-account decision.
-- `shop/`: an order that is paid from an account, a decision over both, and a saga with undo.
+- `account/`: an aggregate, policies, a projection in a table of its own, a compaction and a move between two accounts in one commit.
+- `shop/`: an order that is paid from an account, one that is bought in one commit, and a saga with undo.
 - `main.blood`, `site.blood`: all of it as a program. Run `./domain` for its commands.
 
 > **Status: experimental.** Blood is pre-alpha and its cryptography is unaudited. Read [Limits](#limits)
@@ -62,22 +65,48 @@ export DATABASE_URL="postgres://user@127.0.0.1:5432/mydb?sslmode=disable"
 |---|---|---|
 | Decide commands | `Aggregate`, with `invariant` and `transition` | `core.blood` |
 | Say which instance a command is for | `@derive(hemo.Keyed)`, its field `id` | `keyed.blood` |
-| Send, get an answer back, import old history | `send`, `call` (`Replies`), `import_history` | `runtime.blood` |
-| Decide over several instances | `Decision` for one type, `transact` for any | `core.blood`, `runtime.blood` |
-| Read | `state`, `read`, `list`, `watch`, `events`, `Query` | `read.blood` |
-| Read your own write | `read_after`, `wait_for` | `read.blood` |
-| Build read models, with events of their own | `View`, `Emitter` | `core.blood` |
+| Send a command, import old history | `send`, `import_history` | `runtime.blood` |
+| Change several instances in one commit | `transact` | `runtime.blood` |
+| Read an instance and its events | `state`, `events`, `next_events` | `runtime.blood`, `read.blood` |
+| Build read models, and act outside the store | `tap`, `consume`, `consume_batch` | `model.blood`, `work.blood` |
+| Read your own write from one | `wait_for`, `caught_up` | `read.blood` |
+| Deliver history again | `replay` | `work.blood` |
 | React, now or later | `Policy` | `core.blood` |
 | Run long procedures with undo, signals and sleep | `saga`, `run_saga` | `saga.blood` |
-| Act outside the database | `consume`, `consume_batch` on a `tap` | `work.blood` |
 | Record without deciding | `Log` | `log.blood` |
-| Correct, erase or shorten history | `rewrite`, `erase`, `compact` | `history.blood` |
+| Correct, erase or shorten history | `rewrite`, `erase`, `compact`, `whole_history` | `history.blood` |
 | Make personal data unreadable | `seal`, `open_sealed`, `shred` | `vault.blood` |
 | Put it together, once | `Model` | `model.blood` |
 | Measure and trace | `EventStore.Observed`, `metrics` | `observe.blood` |
 | Test | `story`, `explore`, `Relation` with `simulate` | `testing.blood` |
 
+Only an aggregate's `decide` makes events, and a command answers with its version or a rejection, never
+with data. The exceptions are for maintenance: `import_history`, `rewrite` and `compact`.
+
 Calls to other systems are Blood services: declare one, and provide the real layer or a fake.
+
+## Projections
+
+A projection is a tap that starts at the `Beginning`, and a loop that hands its events to your code:
+
+```blood
+w.tap("summaries", .Beginning)                                          // in the aggregate's `wire`
+hemo.consume("summaries", o, { _key, d => account.summarize(d) })?      // in the worker, next to `turn`
+```
+
+`examples/bank/account/summaries.blood` is a whole one. What yours has to do:
+
+- **Skip what it has.** An event can come twice, also late, from a worker that was thought dead. Keep the
+  last `seq` of each stream next to the data, and check it in the same transaction or statement that
+  writes: `.. ON CONFLICT (id) DO UPDATE .. WHERE s.seq < EXCLUDED.seq`. Checking first and writing after
+  is not enough. Without transactions, as in a CSV file, write `stream` and `seq` along and drop repeats
+  when reading.
+- **Combine streams when reading.** Events come in order within a stream and in any order between them.
+  Keep a row per stream and add rows up in the query.
+- **Follow corrections.** After a `rewrite` or `erase`, `d.change` is `Rewritten` or `Removed` and `d.meta.seq`
+  an old number, so do not skip these: work the stream's rows out again from `whole_history`.
+  Personal data you copied elsewhere is gone only once you have handled that.
+- **Return `Ok` only after the write is committed.** `wait_for` relies on it.
 
 ## Guarantees
 
@@ -86,11 +115,10 @@ Calls to other systems are Blood services: declare one, and provide the real lay
 | Commands to one instance | One at a time, each against the latest state |
 | A repeated command id | Decided once; the same answer again until its receipt is pruned |
 | Events, states, receipt, deliveries | One transaction |
-| Views | Each event counted exactly once |
 | Policies and scheduled commands | Each command decided exactly once |
 | Saga steps that send commands, and their undos | Each decided exactly once |
-| `consume` and `Flow.step`, for outside effects | At least once: pass the stream and number, or `f.key(..)`, on as the idempotency key |
-| Order | By `seq` within a stream and key; none between streams |
+| Taps, with `consume`, and `Flow.step` | At least once: skip by `seq` as above, or pass the stream and number, or `f.key(..)`, on as the idempotency key |
+| Order | By `seq` within a stream; none between streams. An event that fails holds back the rest of its stream |
 
 They hold as long as Postgres keeps what it confirmed. For the loss of a disk, use synchronous
 replication. A sender must repeat a command with the same id until it gets an answer.
@@ -102,14 +130,14 @@ replication. A sender must repeat a command with the same id until it gets an an
 3. `domain install`
 
 Order matters in step 3: from then on, a process that does not know a new consumer cannot send
-commands, since its events would be lost. Run all three before the first command ever, as policies
-only see events committed after they are installed.
+commands, since its events would be lost. Run all three before the first command ever, as policies, and
+taps that start `Now`, only see events committed after they are installed.
 
 | Change | How |
 |---|---|
 | State or `evolve` | Raise `state_version`; states are folded again when next used |
 | Event | Add a variant, an `Option` field or a field with a default. Nothing else |
-| What a view computes | Add it under a new name, install, move readers, `uninstall` the old one, then delete its code |
+| What a projection computes | Add it under a new name with a new table, install, move readers, `uninstall` the old one, then delete its code and table |
 | A policy's steps | Give the policy a new name if events may be waiting |
 | A saga's function | Only when none is running, or under a new name: finished steps are remembered by name and order |
 | Remove a consumer | `uninstall` it first, then delete the code |
@@ -136,16 +164,15 @@ only see events committed after they are installed.
 - Watching is server-sent events that look at the database every 200 ms, not WebSocket. A browser's
   `EventSource` cannot send the token, so read the stream with `fetch`.
 - `rewrite` and `erase` do not reach database backups, logs, commands that wait for their time, or
-  what was already sent elsewhere. While a shared view is rebuilt, its keys read as missing.
+  what was already sent elsewhere.
 - `simulate` tests a `Relation`; nothing checks it in production.
-- A view with one key for everything is updated by one worker at a time, and stops if one event fails.
 
 ## Testing
 
 `blood test` runs everything in memory. Set `TEST_DATABASE_URL` to a throwaway database to run the store
 contract on Postgres too. `examples/bank/crash.sh` needs `blood build domain.main -o examples/bank/domain`
 and Postgres' own tools: it starts a throwaway server, runs the store contract on it, then kills workers
-and the server under load and checks that every amount still adds up.
+and the server under load and checks that every amount still adds up, in the projection too.
 
 ## License
 

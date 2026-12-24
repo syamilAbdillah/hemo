@@ -2,7 +2,7 @@
 ///
 /// A saga is a function that runs again from the top every time something happens to it. What a step
 /// answered is kept, so a step that is done answers from memory. Between two steps the function must
-/// therefore do the same thing every time: no clock, no randomness, no reading of views.
+/// therefore do the same thing every time: no clock, no randomness, no reading of other data.
 ///
 /// ```
 /// fn checkout(mut f: hemo.Flow, order: Order) -> Result<str, hemo.Halt> needs { hemo.EventStore } {
@@ -108,7 +108,7 @@ priv fn find_logged(log: Vec<Logged>, name: str) -> Option<u64> {
 
 impl Subscribers<SagaCommand, SagaEvent> for Saga {
     fn wire(a: Self, mut w: Wire<SagaCommand, SagaEvent>) {
-        w.tap_if(a.name) { e, _m => e is .Started(_) | .GaveUp { .. } | .Logged { wakes: true, .. } }
+        w.tap_if(a.name, .Now) { e, _m => e is .Started(_) | .GaveUp { .. } | .Logged { wakes: true, .. } }
     }
 }
 

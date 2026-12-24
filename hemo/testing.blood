@@ -179,9 +179,9 @@ pub fn simulate<M: Model, X: Relation>(m: M, r: X, commands: Vec<(str, str)>, se
             let a = all[dice.roll(all.len())]
             if a.consumers.len() > 0 {
                 let c = a.consumers[dice.roll(a.consumers.len())]
-                if x < 6 { let _ = turn_one(m, a.kind, c, o)? } else { die(m, a.kind, c, o)? }
+                if c.role == .Policy { if x < 6 { let _ = run_policy(m, a.kind, c, o)? } else { die(m, a.kind, c, o)? } }
             }
-            if !a.feed { let _ = send_due(m, a.kind, o)? }
+            let _ = send_due(m, a.kind, o)?
         } else {
             advance(dice.roll(1500).to_i64())
         }
@@ -198,11 +198,10 @@ priv fn work_left(all: Vec<About>) -> bool needs { EventStore } fails { StoreErr
     false
 }
 
-/// A worker that does the work and is gone before it says so.
+/// A worker that runs a policy and is gone before it says so.
 priv fn die<M: Model>(m: M, kind: str, c: Consumer, o: WorkOptions) needs { EventStore } fails { StoreError } {
-    if c.role == .Tap { return }
     let .Some(b) = EventStore.claim(c.name, claim_options(o, c.retry))? else { return }
-    if c.role == .Policy { for d in b.items { let _ = react(m, kind, c.name, d) } }
+    for d in b.items { let _ = react(m, kind, c.name, d) }
 }
 
 priv fn world(all: Vec<About>, settled: bool) -> World needs { EventStore } fails { StoreError } {

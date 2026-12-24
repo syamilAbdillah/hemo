@@ -28,12 +28,16 @@ test "an order is paid once, or cancelled when the account refuses" {
     }
 }
 
-test "one decision over an account and an order" {
+test "an order is bought in one commit, and paid once" {
     provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
         seed()?
         assert buy_now("n1", "7", "a", 30) is .Ok(r) && r.recorded.len() == 2
         assert buy_now("n1", "7", "a", 30) is .Ok(_)
-        assert buy_now("n2", "8", "a", 71) is .Err(.Rejected("Insufficient"))
+        assert buy_now("n2", "8", "a", 71) is .Err(.Rejected("account: {\"Insufficient\":{\"balance\":70}}"))
+        // No money is taken when it is the order that refuses.
+        assert buy_now("n3", "7", "a", 30) is .Err(.Rejected("order: \"AlreadyPlaced\""))
+        // No policy takes the money a second time.
+        hemo.drain(Bank {}, O)?
         assert balance("a")? == 70
         assert hemo.state(ORDER, "7")?.state.status is .Paid && hemo.state(ORDER, "8")?.version == 0
     }

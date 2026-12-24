@@ -1,5 +1,5 @@
 /// Append-only logs for things that need no decision: page views, sensor readings, chat messages.
-/// The same guarantees as any aggregate, with the same policies, views and taps on top.
+/// The same guarantees as any aggregate, with the same policies and taps on top.
 namespace hemo
 
 /// A log of `T`s, one per id. Implement `Logs` for the consumers.

@@ -53,7 +53,7 @@ impl hemo.Relation for NothingLost {
 @derive(Copy)
 priv struct Accounts {}
 
-impl hemo.Model for Accounts { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(ACCOUNT); p.feed(Inflow {}) } }
+impl hemo.Model for Accounts { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(ACCOUNT) } }
 
 /// The same, with a policy that forgets to bring refused money back.
 @derive(Copy)

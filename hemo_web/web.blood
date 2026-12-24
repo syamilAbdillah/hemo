@@ -2,30 +2,28 @@
 ///
 /// ```
 /// POST /commands/{kind}                   body: the command. Header Idempotency-Key: any text, new for each command
-/// GET  /views/{view}?key=                 one key. &at_least=STREAM:VERSION, from a command's answer
-/// GET  /views/{view}                      a page of keys. ?after= &limit= &prefix= &matching={..}
-/// GET  /views/{view}/watch?key=           server-sent events: the state now, then every change
-/// POST /queries/{query}                   body: the input
 /// GET  /events/{kind}?id=                 &after= &limit=
 /// GET  /events/{kind}/watch?id=           server-sent events: history, `caught_up`, then live
 /// GET  /health, /metrics
 /// ```
+///
+/// Projections are the program's own, and so are the routes that read them: add them next to `routes`,
+/// with `caller` and `caught_up`. `examples/bank/site.blood` does.
 ///
 /// Nobody may do anything until `Access` says so. A layer cannot be generic, so each program writes
 /// its own of a few lines; see `examples/bank/main.blood`.
 namespace hemo_web
 
 const COMMAND: u32 = 1
-const VIEW: u32 = 2
-const WATCH_VIEW: u32 = 4
-const QUERY: u32 = 5
-const EVENTS: u32 = 6
-const WATCH_EVENTS: u32 = 7
-const HEALTH: u32 = 8
-const METRICS: u32 = 9
+const EVENTS: u32 = 2
+const WATCH_EVENTS: u32 = 3
+const HEALTH: u32 = 4
+const METRICS: u32 = 5
+/// The first route id that is free for a program's own routes.
+pub const OWN_ROUTES: u32 = 100
 
 const MAX_ROWS: u64 = 1000
-/// How often a watched view or stream is looked at, and how often a quiet connection is tested.
+/// How often a watched stream is looked at, and how often a quiet connection is tested.
 const POLL_NS: u64 = 200_000_000
 const PING_NS: u64 = 15_000_000_000
 
@@ -47,9 +45,6 @@ pub trait Access {
     /// Who a bearer token belongs to, `None` if it is not valid. See `check_token`.
     fn who(_a: Self, _token: str, _now_ms: u64) -> Option<Who> { .None }
     fn may_send(_a: Self, _who: Who, _kind: str, _id: str, _command: str) -> bool { false }
-    /// `key` is `None` for a list.
-    fn may_read(_a: Self, _who: Who, _view: str, _key: Option<str>) -> bool { false }
-    fn may_ask(_a: Self, _who: Who, _query: str, _input: str) -> bool { false }
     fn may_read_events(_a: Self, _who: Who, _kind: str, _id: str) -> bool { false }
     fn may_see_metrics(_a: Self, _who: Who) -> bool { false }
 }
@@ -86,14 +81,6 @@ pub struct Problem {
 pub struct Sent {
     pub stream: str
     pub version: u64
-    /// JSON text, from an aggregate listed with `replying`.
-    pub reply: Option<str> = .None
-}
-
-@derive(Eq, Show, std.Json)
-pub struct Rows {
-    pub rows: Vec<hemo.Snapshot>
-    pub next: Option<str> = .None
 }
 
 /// An event as the API shows it; `event` is JSON text.
@@ -103,13 +90,10 @@ pub struct Item { pub meta: hemo.Meta, pub event: str }
 @derive(Eq, Show, std.Json)
 pub struct Items { pub items: Vec<Item> }
 
-priv fn problem(status: u16, error: str, detail: str = "") -> http.Response { http.Response.json<Problem>(status, Problem { error: error.clone(), detail: detail.clone() }) }
+pub fn problem(status: u16, error: str, detail: str = "") -> http.Response { http.Response.json<Problem>(status, Problem { error: error.clone(), detail: detail.clone() }) }
 
 pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/commands/{kind}", COMMAND)?
-    b.add(.Get, "/views/{view}", VIEW)?
-    b.add_stream(.Get, "/views/{view}/watch", WATCH_VIEW)?
-    b.add(.Post, "/queries/{query}", QUERY)?
     b.add(.Get, "/events/{kind}", EVENTS)?
     b.add_stream(.Get, "/events/{kind}/watch", WATCH_EVENTS)?
     b.add(.Get, "/health", HEALTH)?
@@ -121,11 +105,8 @@ pub enum Reply { Now(http.Response), Follow(Watch) }
 
 /// One open server-sent event stream.
 pub struct Watch {
-    /// Empty for events.
-    priv view: str
-    /// The view's key, or the stream.
-    priv key: str
-    /// The revision or event number the client has.
+    priv stream: str
+    /// The number of the last event the client has.
     priv at: u64
     priv caught_up: bool
     priv until_ms: u64
@@ -135,19 +116,25 @@ pub struct Watch {
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000 }
 
+/// Who sent a request, or the answer that refuses it.
+pub fn caller<A: Access>(a: A, req: http.Request) -> Result<Who, http.Response> needs { std.sys.Clock } {
+    let .Some(token) = req.bearer() else { return .Ok(nobody()) }
+    match Access.who(a, token, now_ms()) { .Some(who) => .Ok(who.clone()), .None => .Err(not_signed_in()) }
+}
+
+priv fn not_signed_in() -> http.Response { problem(401, "not_signed_in").with_header("WWW-Authenticate", "Bearer") }
+
+/// A wrong guess and a missing permission look the same.
+pub fn refused(who: Who) -> http.Response { if who.id == "" { not_signed_in() } else { problem(403, "not_allowed") } }
+
 /// Answers one request. Blocks for as long as the store takes.
 pub fn respond<M: hemo.Model, A: Access>(m: M, a: A, req: http.Request) -> Reply needs { hemo.EventStore, hemo.Metrics, std.sys.Clock } {
     if http.unmatched_response(req) is .Some(_) { return .Now(problem(if req.match_status == 405 { 405 } else { 404 }, "not_found")) }
     let route = req.route_id()
     if route == HEALTH { return .Now(health()) }
-    let who = match req.bearer() {
-        .None => nobody(),
-        .Some(token) => Access.who(a, token, now_ms()) ?? return .Now(problem(401, "not_signed_in").with_header("WWW-Authenticate", "Bearer")),
-    }
-    // A wrong guess and a missing permission look the same.
-    let refused = if who.id == "" { problem(401, "not_signed_in").with_header("WWW-Authenticate", "Bearer") } else { problem(403, "not_allowed") }
+    let who = match move caller(a, req) { .Ok(w) => w, .Err(r) => return .Now(move r) }
     if route == METRICS {
-        if !Access.may_see_metrics(a, who) { return .Now(move refused) }
+        if !Access.may_see_metrics(a, who) { return .Now(refused(who)) }
         return .Now(match (try hemo.metrics()) { .Ok(text) => http.Response.text(200, text.clone()), .Err(e) => failed(e) })
     }
     let name = req.param(0) ?? return .Now(problem(400, "bad_request", "the path does not decode"))
@@ -155,62 +142,22 @@ pub fn respond<M: hemo.Model, A: Access>(m: M, a: A, req: http.Request) -> Reply
     let body = std.bytes.to_str(req.body_bytes()) ?? return .Now(problem(400, "bad_request", "the body is not UTF-8"))
     if route == COMMAND {
         let id = hemo.key_json(m, name, body) ?? return .Now(problem(400, "bad_request", "no such aggregate, or not one of its commands"))
-        if !Access.may_send(a, who, name, id, body) { return .Now(move refused) }
+        if !Access.may_send(a, who, name, id, body) { return .Now(refused(who)) }
         let key = req.header("Idempotency-Key") ?? ""
         if key == "" || key.len() > 200 { return .Now(problem(400, "bad_request", "send an Idempotency-Key header of 1 to 200 bytes")) }
         // In a space of its own, so that nobody can use up the id of someone else's command, or of one
         // that a policy, timer or saga will send.
         return .Now(sent(hemo.send_json(m, name, "web:${who.id.len()}:${who.id}:$key", body, hemo.SendOptions { final: true, actor: who.id.clone() })))
     }
-    if route == QUERY {
-        if !Access.may_ask(a, who, name, body) { return .Now(move refused) }
-        return .Now(asked(m, name, body))
-    }
+    if route != EVENTS && route != WATCH_EVENTS { return .Now(problem(404, "not_found")) }
     // In the query string, as many routers and proxies refuse or change an encoded slash in a path.
-    let given = value(query, if route == EVENTS || route == WATCH_EVENTS { "id" } else { "key" })
-    if route == VIEW && given is .None {
-        if !Access.may_read(a, who, name, .None) { return .Now(move refused) }
-        if !has_view(m, name) { return .Now(problem(404, "not_found")) }
-        let matching: Option<str> = value(query, "matching")
-        if matching is .Some(json) && (json.contains("u0000") || (try std.json.Value.parse(json)) is .Err(_)) { return .Now(problem(400, "bad_request", "matching is not JSON")) }
-        let limit = number(query, "limit", 100) ?? return .Now(problem(400, "bad_request", "limit is not a number"))
-        let after = value(query, "after") ?? ""
-        let prefix = value(query, "prefix") ?? ""
-        if after.contains("\u{0}") || prefix.contains("\u{0}") { return .Now(problem(400, "bad_request")) }
-        let o = hemo.ListOptions { after: move after, limit: std.num.min<u64>(limit, MAX_ROWS), prefix: move prefix, matching: move matching }
-        return .Now(match (try hemo.EventStore.list(name, o)) {
-            .Ok(rows) => {
-                let next = if rows.len() > 0 && rows.len() == o.limit { Option<str>.Some(rows[rows.len() - 1].key.clone()) } else { Option<str>.None }
-                http.Response.json<Rows>(200, Rows { rows: rows.clone(), next: move next })
-            }
-            .Err(e) => failed(e),
-        })
-    }
-    let key = given ?? return .Now(problem(400, "bad_request", "say which one"))
+    let key = value(query, "id") ?? return .Now(problem(400, "bad_request", "say which one"))
     if key.contains("\u{0}") { return .Now(problem(400, "bad_request")) }
-    if route == VIEW || route == WATCH_VIEW {
-        if !Access.may_read(a, who, name, .Some(key.clone())) { return .Now(move refused) }
-        if !has_view(m, name) { return .Now(problem(404, "not_found")) }
-        if value(query, "at_least") is .Some(text) {
-            match seen(name, text) {
-                .Some(.Ok(true)) => (),
-                .Some(.Ok(false)) => return .Now(problem(409, "not_yet").with_header("Retry-After", "1")),
-                .Some(.Err(e)) => return .Now(failed(e)),
-                .None => return .Now(problem(400, "bad_request", "at_least is not STREAM:VERSION")),
-            }
-        }
-        if route == WATCH_VIEW { return .Follow(Watch { view: move name, key: move key, at: last_id(req), caught_up: false, until_ms: who.until_ms, next_ns: 0, ping_ns: 0 }) }
-        return .Now(match (try hemo.EventStore.read(name, key)) {
-            .Ok(.Some(s)) => http.Response.json<hemo.Snapshot>(200, s),
-            .Ok(.None) => problem(404, "not_found"),
-            .Err(e) => failed(e),
-        })
-    }
-    if !Access.may_read_events(a, who, name, key) { return .Now(move refused) }
+    if !Access.may_read_events(a, who, name, key) { return .Now(refused(who)) }
     if !has_kind(m, name) { return .Now(problem(404, "not_found")) }
     let stream = "$name/$key"
     let after = number(query, "after", 0) ?? return .Now(problem(400, "bad_request", "after is not a number"))
-    if route == WATCH_EVENTS { return .Follow(Watch { view: "", key: move stream, at: std.num.max<u64>(after, last_id(req)), caught_up: false, until_ms: who.until_ms, next_ns: 0, ping_ns: 0 }) }
+    if route == WATCH_EVENTS { return .Follow(Watch { stream: move stream, at: std.num.max<u64>(after, last_id(req)), caught_up: false, until_ms: who.until_ms, next_ns: 0, ping_ns: 0 }) }
     let limit = number(query, "limit", 100) ?? return .Now(problem(400, "bad_request", "limit is not a number"))
     .Now(match (try hemo.EventStore.history(stream, after, std.i64.MAX.to_u64(), std.num.min<u64>(limit, MAX_ROWS))) {
         .Ok(all) => {
@@ -227,13 +174,13 @@ priv fn health() -> http.Response needs { hemo.EventStore } {
 }
 
 /// The reason stays inside: it can hold data.
-priv fn failed(e: hemo.StoreError) -> http.Response {
+pub fn failed(e: hemo.StoreError) -> http.Response {
     match e { .Backend(_) | .Conflict => problem(503, "busy"), _ => problem(500, "failed") }
 }
 
 priv fn sent(r: Result<hemo.Receipt, hemo.SendError<str>>) -> http.Response {
     match r {
-        .Ok(x) => http.Response.json<Sent>(200, Sent { stream: x.recorded[0].stream.clone(), version: x.version(), reply: x.reply.clone() }),
+        .Ok(x) => http.Response.json<Sent>(200, Sent { stream: x.recorded[0].stream.clone(), version: x.version() }),
         .Err(.Rejected(json)) => http.Response.json<Problem>(422, Problem { error: "rejected", rejection: .Some(json.clone()) }),
         .Err(.CommandIdReused) => problem(409, "id_reused"),
         .Err(.Contention) | .Err(.Store(_)) | .Err(.Outdated(_)) => problem(503, "busy").with_header("Retry-After", "1"),
@@ -241,29 +188,15 @@ priv fn sent(r: Result<hemo.Receipt, hemo.SendError<str>>) -> http.Response {
     }
 }
 
-priv fn asked<M: hemo.Model>(m: M, query: str, input: str) -> http.Response needs { hemo.EventStore } {
-    let plan = hemo.answer(m, .Plan { query: query.clone(), input: input.clone() })
-    if !plan.known { return problem(404, "not_found") }
-    let .Some(o) = plan.list else { return problem(400, "bad_request", "the input does not decode") }
-    let rows = match move (try hemo.EventStore.list(plan.text, o)) { .Ok(r) => r, .Err(e) => return failed(e) }
-    let a = hemo.answer(m, .Answer { query: query.clone(), input: input.clone(), rows: move rows })
-    if a.fault is .Some(_) { return problem(500, "failed") }
-    http.Response.text(200, a.text.clone()).with_content_type("application/json")
-}
-
-/// `STREAM:VERSION`; `None` if it is not that.
-priv fn seen(view: str, at_least: str) -> Option<Result<bool, hemo.StoreError>> needs { hemo.EventStore } {
+/// Whether a tap has handled the command that was answered with `at_least`, from `Sent.mark`:
+/// `STREAM:VERSION`. `None` if it is not that. For a route that reads a projection.
+pub fn caught_up(tap: str, at_least: str) -> Option<Result<bool, hemo.StoreError>> needs { hemo.EventStore } {
     let parts = at_least.split(":")
     if parts.len() < 2 || at_least.contains("\u{0}") { return .None }
     let last = parts[parts.len() - 1]
     let version = std.num.parse_u64(last) ?? return .None
     let stream = at_least[0..at_least.len() - last.len() - 1].clone()
-    match (try hemo.EventStore.seen(view, stream, version)) { .Ok(yes) => .Some(.Ok(yes)), .Err(e) => .Some(.Err(e.clone())) }
-}
-
-priv fn has_view<M: hemo.Model>(m: M, name: str) -> bool {
-    for x in hemo.answer(m, .About).about { for c in x.consumers { if c.name == name && c.role == .View { return true } } }
-    false
+    match (try hemo.EventStore.seen(tap, stream, version)) { .Ok(yes) => .Some(.Ok(yes)), .Err(e) => .Some(.Err(e.clone())) }
 }
 
 priv fn has_kind<M: hemo.Model>(m: M, name: str) -> bool {
@@ -271,12 +204,13 @@ priv fn has_kind<M: hemo.Model>(m: M, name: str) -> bool {
     false
 }
 
-priv fn pairs(req: http.Request) -> Option<Vec<(str, str)>> {
+/// The query string, decoded.
+pub fn pairs(req: http.Request) -> Option<Vec<(str, str)>> {
     let raw = std.bytes.to_str(req.query()) ?? return .None
     (try http.parse_query_pairs(raw)).ok()
 }
 
-priv fn value(all: Vec<(str, str)>, name: str) -> Option<str> {
+pub fn value(all: Vec<(str, str)>, name: str) -> Option<str> {
     for x in all { if x.0 == name { return .Some(x.1.clone()) } }
     .None
 }
@@ -298,32 +232,18 @@ priv fn follow(mut w: Watch, mut out: std.bytes.Bytes) -> http.PullStep needs { 
     w.next_ns = now + POLL_NS
     if now_ms() >= w.until_ms { return .Done }
     let wrote = false
-    if w.view != "" {
-        match (try hemo.EventStore.read(w.view, w.key)) {
-            // The client connects again and goes on from the last id it got.
-            .Err(_) => return .Abort,
-            .Ok(.Some(s)) => {
-                if s.revision != w.at {
-                    http.sse_event(mut out, "state", "${s.revision}", std.json.encode<hemo.Snapshot>(s))
-                    w.at = s.revision
-                    wrote = true
-                }
-            }
-            .Ok(.None) => (),
-        }
-    } else {
-        let page = match move (try hemo.EventStore.history(w.key, w.at, std.i64.MAX.to_u64(), 100)) { .Ok(p) => p, .Err(_) => return .Abort }
-        for x in page {
-            http.sse_event(mut out, "event", "${x.meta.seq}", std.json.encode<Item>(Item { meta: x.meta.clone(), event: x.event.clone() }))
-            w.at = x.meta.seq
-            wrote = true
-        }
-        if page.len() == 100 { w.next_ns = 0; return .More }
-        if !w.caught_up {
-            w.caught_up = true
-            http.sse_event(mut out, "caught_up", "", "${w.at}")
-            wrote = true
-        }
+    // After `Abort` the client connects again and goes on from the last id it got.
+    let page = match move (try hemo.EventStore.history(w.stream, w.at, std.i64.MAX.to_u64(), 100)) { .Ok(p) => p, .Err(_) => return .Abort }
+    for x in page {
+        http.sse_event(mut out, "event", "${x.meta.seq}", std.json.encode<Item>(Item { meta: x.meta.clone(), event: x.event.clone() }))
+        w.at = x.meta.seq
+        wrote = true
+    }
+    if page.len() == 100 { w.next_ns = 0; return .More }
+    if !w.caught_up {
+        w.caught_up = true
+        http.sse_event(mut out, "caught_up", "", "${w.at}")
+        wrote = true
     }
     if wrote || w.ping_ns == 0 { w.ping_ns = now + PING_NS }
     if now >= w.ping_ns {
