@@ -1,5 +1,5 @@
 /// Ways to test a domain: one instance as a story, one instance in every reachable state, and the
-/// whole model under crashes.
+/// whole model, by hand or under crashes.
 namespace hemo
 
 /// One instance, without a store. `given` its past, `when` a command comes, `then` these events.
@@ -21,7 +21,7 @@ pub struct Story<A, S, C, E, R> {
     last: Answer
 }
 
-pub fn story<A: Aggregate<S, C, E, R> + Subscribers<C, E> + std.Clone, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>) -> Story<A, S, C, E, R> {
+pub fn story<A: Aggregate<S, C, E, R> + Subscribers<S, C, E> + std.Clone, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(h: Of<A, S, C, E, R>) -> Story<A, S, C, E, R> {
     Story { h: Of { it: h.it.clone() }, now_ms: 1_000_000, actor: "", state: std.json.encode<S>(Aggregate.initial(h.it)), version: 0, commands: 0, last: Answer.empty() }
 }
 
@@ -30,7 +30,7 @@ priv fn Story.ctx<A: Aggregate<S, C, E, R>, S, C, E, R>(s: Story<A, S, C, E, R>,
 }
 
 /// What has happened so far. Checked against the rules, like everything.
-pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, events: Vec<E>) needs { std.test.Asserts } {
+pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<S, C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(mut s: Story<A, S, C, E, R>, events: Vec<E>) needs { std.test.Asserts } {
     let before = std.json.decode<S>(s.state) ?? { assert false; return }
     let out = Answer.empty()
     advance(s.h, before, events, s.ctx("story"), mut out)
@@ -39,7 +39,7 @@ pub fn Story.given<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C:
     s.version += events.len()
 }
 
-pub fn Story.when<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut s: Story<A, S, C, E, R>, c: C) needs { std.test.Asserts } {
+pub fn Story.when<A: Aggregate<S, C, E, R> + Subscribers<S, C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(mut s: Story<A, S, C, E, R>, c: C) needs { std.test.Asserts } {
     s.commands += 1
     let kind = Aggregate.kind(s.h.it)
     let ctx = s.ctx(Keyed.key(c))
@@ -80,7 +80,7 @@ pub struct Explored {
 ///
 /// Time stands still, and `ctx.version` is the length of the path: a `decide` that looks at them is
 /// not fully explored.
-pub fn explore<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, commands: Vec<C>, limit: u64, within: S -> bool) -> Explored {
+pub fn explore<A: Aggregate<S, C, E, R> + Subscribers<S, C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(h: Of<A, S, C, E, R>, commands: Vec<C>, limit: u64, within: S -> bool) -> Explored {
     let kind = Aggregate.kind(h.it)
     let first = std.json.encode<S>(Aggregate.initial(h.it))
     let found: Set<str> = Set.new()
@@ -120,10 +120,199 @@ priv fn note_variant(mut seen: Vec<str>, json: str) {
     if !seen.contains(parts[1]) { seen.push(parts[1].clone()) }
 }
 
+/// Keeps every object in memory.
+pub layer Cell.Memory: Cell {
+    let all: Shared<Mutex<Map<str, Map<str, str>>>> = Shared.new_mutex<Map<str, Map<str, str>>>(Map.new())
+    fn get(stream: str, key: str) -> Option<str> { all.with_mutex { mut m => if m.get_view(stream) is .Some(o) { o.get_cloned(key) } else { .None } } }
+    fn put(stream: str, key: str, value: str) -> () {
+        all.with_mutex { mut m =>
+            let o = m.remove(stream) ?? Map.new()
+            o.insert(key.clone(), value.clone())
+            m.insert(stream.clone(), move o)
+        }
+    }
+    fn drop(stream: str, key: str) -> () {
+        all.with_mutex { mut m =>
+            let o = m.remove(stream) ?? Map.new()
+            let _ = o.remove(key)
+            m.insert(stream.clone(), move o)
+        }
+    }
+    fn wipe(stream: str) -> () { all.with_mutex { mut m => { let _ = m.remove(stream) } } }
+}
+
+/// A whole model at work in one process: every object, the jobs between them, and as much of D1 and the
+/// queues as is needed to see what they were given. SQL is not run.
+///
+/// ```
+/// provide { hemo.Cell.Memory } {
+///     let l = hemo.local()
+///     assert l.send(Bank {}, ACCOUNT, "c1", Command.Open { id: "a" }) is .Ok(1)
+///     l.settle(Bank {})
+///     assert l.state(Bank {}, ACCOUNT, "a").status is .Open
+/// }
+/// ```
+pub struct Local {
+    /// The clock. Move it on, then `settle`.
+    pub now_ms: u64
+    /// Statements that were run, and messages that were sent.
+    pub sql: Vec<Stmt>
+    pub messages: Vec<str>
+    /// What went into R2 buckets: names and lines.
+    pub archived: Vec<(str, Vec<str>)>
+    priv objects: Vec<Object>
+    /// How far D1 is, by projection and stream.
+    priv progress: Map<str, u64>
+    priv directory: Vec<str>
+}
+
+priv struct Object { stream: str, jobs: Vec<Job>, wake_ms: Option<u64> }
+
+pub fn local() -> Local { Local { now_ms: 1_000_000, sql: [], messages: [], archived: [], objects: [], progress: Map.new(), directory: [] } }
+
+pub enum SendError<R> {
+    /// The domain said no.
+    Rejected(R)
+    /// Anything else, with `Problem.error`.
+    Refused { status: u16, error: str, detail: str }
+}
+
+/// Calls one object, as the Worker does.
+pub fn Local.call<M: Model>(mut l: Local, m: M, stream: str, op: Op) -> Reply needs { Cell } {
+    let r = run_object(m, stream, l.now_ms, op)
+    if !r.changed { return r }
+    for o in mut l.objects { if o.stream == stream { o.jobs = r.jobs.clone(); o.wake_ms = r.wake_ms; return r } }
+    l.objects.push(Object { stream: stream.clone(), jobs: r.jobs.clone(), wake_ms: r.wake_ms })
+    r
+}
+
+/// Sends a command, and answers with the version after it.
+pub fn Local.send<M: Model, A: Aggregate<S, C, E, R>, S, C: std.Json, E, R: std.Json>(mut l: Local, m: M, h: Of<A, S, C, E, R>, command_id: str, c: C) -> Result<u64, SendError<R>> needs { Cell } {
+    let json = std.json.encode<C>(c)
+    let stream = match stream_for(m, Aggregate.kind(h.it), json, command_id) { .Ok(x) => x.clone(), .Err(why) => return .Err(.Refused { status: 400, error: "bad_request", detail: why.clone() }) }
+    let op = Op.Send { command_id: command_id.clone(), command: json.clone(), actor: "test", root: "", final: true }
+    let r = l.call(m, stream, op)
+    // The host waits for a decision to finish. Here it is made to.
+    for _ in 0..100 {
+        if r.status != 423 { break }
+        let doing = l.next_deciding() ?? l.next_job() ?? break
+        l.perform(m, doing, true) { _r => .Failed("there is no network here") }
+        r = l.call(m, stream, op)
+    }
+    if r.status == 200 { return .Ok((std.json.decode<Sent>(r.body) ?? Sent { stream: "", version: 0 }).version) }
+    let p = std.json.decode<Problem>(r.body) ?? Problem { error: "failed" }
+    if p.rejection is .Some(json) && (try std.json.decode<R>(json)) is .Ok(_) { return .Err(.Rejected(std.json.decode<R>(json) ?? return .Err(.Refused { status: 500, error: "failed", detail: "" }))) }
+    .Err(.Refused { status: r.status, error: p.error.clone(), detail: p.detail.clone() })
+}
+
+@derive(std.Json)
+priv struct Current<S> { version: u64, state: S }
+
+/// An event as it was recorded.
+@derive(std.Json)
+pub struct Past<E> { pub meta: Meta, pub event: E }
+
+@derive(std.Json)
+priv struct Pasts<E> { version: u64, items: Vec<Past<E>> }
+
+/// The latest state of an instance.
+pub fn Local.state<M: Model, A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(mut l: Local, m: M, h: Of<A, S, C, E, R>, id: str) -> S needs { Cell } {
+    match move (try std.json.decode<Current<S>>(l.call(m, "${Aggregate.kind(h.it)}/$id", .State { who: .None }).body)) { .Ok(now) => { let Current { state, .. } = move now; move state }, .Err(_) => Aggregate.initial(h.it) }
+}
+
+pub fn Local.events<M: Model, A: Aggregate<S, C, E, R>, S, C, E: std.Json, R>(mut l: Local, m: M, h: Of<A, S, C, E, R>, id: str) -> Vec<Past<E>> needs { Cell } {
+    match move (try std.json.decode<Pasts<E>>(l.call(m, "${Aggregate.kind(h.it)}/$id", .Events { after: 0, limit: 1000, who: .None }).body)) { .Ok(p) => { let Pasts { items, .. } = move p; move items }, .Err(_) => [] }
+}
+
+/// Does everything there is to do now. No other system answers; see `settle_with`.
+pub fn Local.settle<M: Model>(mut l: Local, m: M) needs { Cell } { l.settle_with(m) { _r => .Failed("there is no network here") } }
+
+/// The same, with `fetch` for the other systems.
+pub fn Local.settle_with<M: Model>(mut l: Local, m: M, fetch: Request -> Outcome) needs { Cell } {
+    while true {
+        if l.next_job() is .Some(at) { l.perform(m, at, true, fetch); continue }
+        if !l.wake_one(m) { return }
+    }
+}
+
+/// Does every job there is, and has every object die before it hears of it. `settle` then does them again.
+pub fn Local.crash<M: Model>(mut l: Local, m: M) needs { Cell } {
+    for i in 0..l.objects.len() {
+        for j in 0..l.objects[i].jobs.len() { if j < l.objects[i].jobs.len() { l.perform(m, (i, j), false) { _r => .Failed("there is no network here") } } }
+    }
+}
+
+/// The first object that has a job.
+priv fn Local.next_job(l: Local) -> Option<(u64, u64)> {
+    for i in 0..l.objects.len() { if l.objects[i].jobs.len() > 0 { return .Some((i, 0u64)) } }
+    .None
+}
+
+/// The first job of a decision.
+priv fn Local.next_deciding(l: Local) -> Option<(u64, u64)> {
+    for i in 0..l.objects.len() { for j in 0..l.objects[i].jobs.len() { if l.objects[i].jobs[j].task is .Hold { .. } | .Tell { .. } { return .Some((i, j)) } } }
+    .None
+}
+
+/// Wakes an object whose alarm is due.
+priv fn Local.wake_one<M: Model>(mut l: Local, m: M) -> bool needs { Cell } {
+    for i in 0..l.objects.len() {
+        if l.objects[i].wake_ms is .Some(at) && at <= l.now_ms {
+            let stream = l.objects[i].stream.clone()
+            l.objects[i].wake_ms = .None
+            let _ = l.call(m, stream, .Wake)
+            return true
+        }
+    }
+    false
+}
+
+/// Does a job. Unless it is `told`, the object never hears of it, as after a crash.
+priv fn Local.perform<M: Model>(mut l: Local, m: M, at: (u64, u64), told: bool, fetch: Request -> Outcome) needs { Cell } {
+    let stream = l.objects[at.0].stream.clone()
+    let job = l.objects[at.0].jobs[at.1].clone()
+    let outcome: Outcome = match job.work {
+        .Send { stream: to, command_id, command, actor, root } => {
+            let r = l.call(m, to, .Send { command_id: command_id.clone(), command: command.clone(), actor: actor.clone(), root: root.clone(), final: true })
+            if r.status == 200 { .Ok } else if r.status == 422 { .Rejected((std.json.decode<Problem>(r.body) ?? Problem { error: "" }).rejection ?? "null") } else { .Failed(r.body.clone()) }
+        }
+        .Sql { projection, from, to, statements } => {
+            let key = "$projection $stream"
+            let has = l.progress.get_cloned(key) ?? 0
+            if has != from { .Behind(has) } else {
+                l.progress.insert(move key, to)
+                for s in statements { l.sql.push(s.clone()) }
+                .Ok
+            }
+        }
+        .Queue { messages, .. } => { for x in messages { l.messages.push(x.clone()) }; .Ok }
+        .Fetch { request, .. } => fetch(request),
+        .Ask(all) => {
+            let first = Option<Response>.None
+            let bad = Option<str>.None
+            for q in all {
+                let r = l.call(m, q.stream, q.op)
+                if r.status != 200 { bad = .Some(r.body.clone()); break }
+                if first is .None { first = .Some(Response { status: 200, body: r.body.clone() }) }
+            }
+            if bad is .Some(why) { .Failed(why.clone()) } else if first is .Some(r) { .Answered(r.clone()) } else { .Ok }
+        }
+        .Archive { key, lines, .. } => { l.archived.push((key.clone(), lines.clone())); .Ok }
+        .Erased { projection, statements } => {
+            let _ = l.progress.remove("$projection $stream")
+            for s in statements { l.sql.push(s.clone()) }
+            .Ok
+        }
+        .List => { if !l.directory.contains(stream) { l.directory.push(stream.clone()) }; .Ok }
+        .Unlist => { l.directory.retain { x => x != stream }; .Ok }
+    }
+    if told { let _ = l.call(m, stream, .Done { task: job.task.clone(), outcome: move outcome }) }
+}
+
 /// The latest state of everything, for a `Relation`.
 pub struct World {
-    states: Vec<(str, str)>
-    /// Nothing waits to be handled, so whatever policies do is done.
+    priv states: Vec<(str, str)>
+    /// Nothing is left to do, so whatever policies do is done.
     pub settled: bool
 }
 
@@ -133,8 +322,8 @@ pub fn World.all<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(w: World, h: Of
     let out: Vec<(str, S)> = []
     for x in w.states {
         if !x.0.starts_with(prefix) { continue }
-        let s = std.json.decode<S>(x.1) ?? continue
-        out.push((id_of(x.0), move s))
+        let Current { version, state } = std.json.decode<Current<S>>(x.1) ?? continue
+        if version > 0 { out.push((id_of(x.0), move state)) }
     }
     out
 }
@@ -146,72 +335,66 @@ pub trait Relation {
     fn broken(r: Self, w: World) -> Option<str>;
 }
 
-struct Dice { x: u64 }
+priv struct Dice { x: u64 }
 
-fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
     // Small multiplier, so that nothing overflows.
     d.x = (d.x * 48271 + 11) % 2147483647
     d.x / 7 % sides
 }
 
-/// Sends `commands` (aggregate, JSON) in random order while workers run, die after acting and before
-/// acknowledging, and lose their leases. Checks `r` after every step and once more when all is
-/// settled, and says how it was broken. `seed` picks the order. Give each run a store of its own:
+/// Sends `commands` (aggregate, JSON) in random order while jobs run, in any order, and are lost after they
+/// were done. Checks `r` after every step and once more when nothing is left, alarms included, and says how
+/// it was broken. `seed` picks the order. Give each run a store of its own:
 ///
 /// ```
-/// for seed in 0..50 { provide { std.sys.Clock.Test, hemo.EventStore.Memory } {
-///     assert hemo.simulate(m, r, commands, seed) { ms => std.sys.Clock.Test.advance(std.time.millis(ms)) }? == .None
-/// } }
+/// for seed in 0..50 { provide { hemo.Cell.Memory } { assert hemo.simulate(m, r, commands, seed) == .None } }
 /// ```
-pub fn simulate<M: Model, X: Relation>(m: M, r: X, commands: Vec<(str, str)>, seed: u64, advance: i64 -> ()) -> Option<str> needs { EventStore } fails { StoreError } {
+pub fn simulate<M: Model, X: Relation>(m: M, r: X, commands: Vec<(str, str)>, seed: u64) -> Option<str> needs { Cell } {
+    let l = local()
+    l.simulate(m, r, commands, seed)
+}
+
+/// The same, from what there is.
+pub fn Local.simulate<M: Model, X: Relation>(mut l: Local, m: M, r: X, commands: Vec<(str, str)>, seed: u64) -> Option<str> needs { Cell } {
     let dice = Dice { x: seed * 7919 + 17 }
-    let o = WorkOptions { batch: 1 + dice.roll(3), lease_ms: 1000 }
-    let _ = install(m)?
-    let all = answer(m, .About).about
     let left: Vec<u64> = []
     for i in 0..commands.len() { left.push(i) }
-    while left.len() > 0 || work_left(all)? {
+    for _ in 0..20_000 {
+        let busy: Vec<(u64, u64)> = []
+        for i in 0..l.objects.len() { for j in 0..l.objects[i].jobs.len() { busy.push((i, j)) } }
         let x = dice.roll(10)
-        if left.len() > 0 && x < 4 {
+        if left.len() > 0 && (x < 4 || busy.len() == 0) {
             let i = left.remove(dice.roll(left.len())) ?? 0
-            let _ = send_json(m, commands[i].0, "command-$i", commands[i].1)
-        } else if x < 9 {
-            let a = all[dice.roll(all.len())]
-            if a.consumers.len() > 0 {
-                let c = a.consumers[dice.roll(a.consumers.len())]
-                if c.role == .Policy { if x < 6 { let _ = run_policy(m, a.kind, c, o)? } else { die(m, a.kind, c, o)? } }
+            match stream_for(m, commands[i].0, commands[i].1, "command-$i") {
+                .Err(why) => return .Some("command $i: $why"),
+                .Ok(stream) => {
+                    let r = l.call(m, stream, .Send { command_id: "command-$i", command: commands[i].1.clone(), actor: "", root: "", final: true })
+                    // Like a client that sends it again.
+                    if r.status == 423 || r.status == 503 { left.push(i); l.now_ms += dice.roll(500); let _ = l.wake_one(m) }
+                }
             }
-            let _ = send_due(m, a.kind, o)?
-        } else {
-            advance(dice.roll(1500).to_i64())
+        } else if busy.len() > 0 {
+            if x == 9 { l.now_ms += dice.roll(1500); let _ = l.wake_one(m) } else { l.perform(m, busy[dice.roll(busy.len())], x < 7) { _q => .Failed("there is no network here") } }
+        } else if !l.wake_one(m) {
+            let next: Option<u64> = .None
+            for o in l.objects { if o.wake_ms is .Some(at) { next = .Some(std.num.min<u64>(at, next ?? at)) } }
+            let .Some(at) = next else {
+                return match Relation.broken(r, l.world(m, true)) { .Some(why) => .Some("seed $seed, settled: $why"), .None => .None }
+            }
+            l.now_ms = at
         }
-        if Relation.broken(r, world(all, false)?) is .Some(why) { return .Some("seed $seed: $why") }
+        if Relation.broken(r, l.world(m, false)) is .Some(why) { return .Some("seed $seed: $why") }
     }
-    match Relation.broken(r, world(all, true)?) { .Some(why) => .Some("seed $seed, settled: $why"), .None => .None }
+    .Some("seed $seed: there is no end to it")
 }
 
-/// Taps are the program's own business, so what they wait for does not count.
-priv fn work_left(all: Vec<About>) -> bool needs { EventStore } fails { StoreError } {
-    let taps: Vec<str> = []
-    for a in all { for c in a.consumers { if c.role == .Tap { taps.push(c.name.clone()) } } }
-    for lag in EventStore.status()? { if lag.waiting > 0 && !taps.contains(lag.name) { return true } }
-    false
-}
-
-/// A worker that runs a policy and is gone before it says so.
-priv fn die<M: Model>(m: M, kind: str, c: Consumer, o: WorkOptions) needs { EventStore } fails { StoreError } {
-    let .Some(b) = EventStore.claim(c.name, claim_options(o, c.retry))? else { return }
-    for d in b.items { let _ = react(m, kind, c.name, d) }
-}
-
-priv fn world(all: Vec<About>, settled: bool) -> World needs { EventStore } fails { StoreError } {
+priv fn Local.world<M: Model>(mut l: Local, m: M, settled: bool) -> World needs { Cell } {
     let w = World { states: [], settled }
-    for a in all {
-        let after = ""
-        while EventStore.next_stream(a.kind, after)? is .Some(at) {
-            w.states.push((at.stream.clone(), EventStore.load([at.stream.clone()], "")?.instances[0].state.clone() ?? ""))
-            after = at.stream.clone()
-        }
+    for i in 0..l.objects.len() {
+        let stream = l.objects[i].stream.clone()
+        let r = l.call(m, stream, .State { who: .None })
+        w.states.push((move stream, r.body.clone()))
     }
     w
 }

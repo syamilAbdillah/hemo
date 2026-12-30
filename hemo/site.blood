@@ -1,0 +1,210 @@
+/// The model as an HTTP API. The Worker checks who asks and does what the `Plan` says.
+///
+/// ```
+/// POST   /commands/{kind}          body: the command. Header Idempotency-Key: any text, new for each command.
+///                                  With ?at=MS, milliseconds since 1970, it is sent then
+/// DELETE /commands/{kind}?id=      takes back what was sent with ?at= and the same Idempotency-Key
+/// GET    /state/{kind}?id=         the latest state of an aggregate, saga or view
+/// GET    /state/{kind}/watch?id=   a WebSocket: the state now, and after every change
+/// GET    /events/{kind}?id=        &after= &limit=
+/// GET    /events/{kind}/watch?id=  &after=  a WebSocket: history, then every event as it happens
+/// GET    /queries/{name}?..        what a projection says
+/// GET    /status/{kind}?id=        how far every consumer is
+/// GET    /status                   which new projections and feeds are still being given history
+/// POST   /rewrites/{kind}/{name}?id=  body: what the rewrite is given. Header Idempotency-Key
+/// DELETE /instances/{kind}?id=     erases an instance
+/// DELETE /keys?subject=           forgets the key of a subject, and with it every `Sealed` value of theirs
+/// POST   /poke/{kind}?id=          tries everything again now
+/// POST   /poke?after=              the same for a page of all instances. Answers with the next `after`
+/// GET    /health
+/// ```
+///
+/// Views and queries take &at_least=STREAM:VERSION, from the answer to a command, any number of times: 409
+/// `not_yet` until that command is in what is read.
+namespace hemo
+
+/// Who is asking. `id` is kept with every event they cause, as `Meta.actor`.
+@derive(Eq, Show, std.Json)
+pub struct Who {
+    /// Empty: nobody has signed in.
+    pub id: str
+    pub roles: Vec<str> = []
+    /// Milliseconds since 1970. After this, watching stops too. 0: no end.
+    pub until_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Pair { pub name: str, pub value: str }
+
+/// The query string.
+@derive(Eq, Show, std.Json)
+pub struct Params { pub all: Vec<Pair> }
+
+pub fn Params.get(p: Params, name: str) -> Option<str> {
+    for x in p.all { if x.name == name { return .Some(x.value.clone()) } }
+    .None
+}
+
+pub fn Params.all_of(p: Params, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.all { if x.name == name { out.push(x.value.clone()) } }
+    out
+}
+
+/// `None` if it is there and not a number.
+pub fn Params.number(p: Params, name: str, fallback: u64) -> Option<u64> {
+    let .Some(text) = p.get(name) else { return .Some(fallback) }
+    let n = std.num.parse_u64(text) ?? return .None
+    // JavaScript cannot say more.
+    if n > 9_007_199_254_740_991 { .None } else { .Some(n) }
+}
+
+/// What a query comes down to.
+pub enum Query {
+    /// There is no query of that name.
+    Unknown
+    Refused
+    /// A parameter is missing or wrong.
+    Bad(str)
+    /// Rows of one of the projection's tables.
+    Read { projection: str, statement: Stmt }
+}
+
+/// What the API may be used for. Everything is refused unless allowed here. These see what is asked, not
+/// the state it is about. A rule about sending that needs the state belongs in `decide`, which gets `who.id`
+/// as `ctx.actor`. One about reading belongs in the `may_read` of a `View`.
+pub trait Site {
+    /// `id` is empty for a decision.
+    fn may_send(_s: Self, _who: Who, _kind: str, _id: str, _command: str) -> bool { false }
+    /// State and events of an aggregate or saga. That is everything about it: what users may see is better a view.
+    fn may_read(_s: Self, _who: Who, _kind: str, _id: str) -> bool { false }
+    /// Status, erase, rewrite and poke.
+    fn may_manage(_s: Self, _who: Who) -> bool { false }
+    fn query(_s: Self, _who: Who, _name: str, _p: Params) -> Query { .Unknown }
+}
+
+/// An HTTP request, once it is known who sent it.
+@derive(Eq, Show, std.Json)
+pub struct Call {
+    pub method: str
+    /// Split at the slashes and decoded, without the empty part before the first.
+    pub path: Vec<str>
+    pub params: Params
+    /// The header Idempotency-Key.
+    pub key: str = ""
+    pub body: str = ""
+    pub who: Who
+}
+
+/// What the Worker does about a `Call`.
+@derive(Eq, Show, std.Json)
+pub enum Plan {
+    Answer { reply: Reply }
+    /// The answer is the object's, once those of `first` answer `true`.
+    Object { stream: str, op: Op, first: Vec<Question> }
+    /// `state` instead of events.
+    Watch { stream: str, after: u64, who: Who, state: bool }
+    /// The rows are the answer, once those of `first` answer `true`.
+    Read { statement: Stmt, first: Vec<Question> }
+    Progress
+    PokeAll { after: str }
+}
+
+/// A wrong guess and a missing permission look the same.
+priv fn refused(who: Who) -> Plan { .Answer(if who.id == "" { problem(401, "not_signed_in") } else { problem(403, "not_allowed") }) }
+
+priv fn bad(why: str) -> Plan { .Answer(problem(400, "bad_request", why)) }
+
+pub fn route<M: Model + Site>(m: M, c: Call) -> Plan {
+    let get = c.method == "GET"
+    let post = c.method == "POST"
+    let delete = c.method == "DELETE"
+    let first = if c.path.len() > 0 { c.path[0].clone() } else { "" }
+    if get && c.path.len() == 1 && first == "health" { return .Answer(Reply { status: 200, body: "true" }) }
+    if post && c.path.len() == 1 && first == "poke" { return if Site.may_manage(m, c.who) { .PokeAll { after: c.params.get("after") ?? "" } } else { refused(c.who) } }
+    if get && c.path.len() == 1 && first == "status" { return if Site.may_manage(m, c.who) { .Progress } else { refused(c.who) } }
+    if c.path.len() < 2 { return .Answer(problem(404, "not_found")) }
+    let name = c.path[1].clone()
+    if get && first == "queries" && c.path.len() == 2 { return query(m, c, name) }
+    let watch = get && (first == "events" || first == "state") && c.path.len() == 3 && c.path[2] == "watch"
+    let rewrite = post && first == "rewrites" && c.path.len() == 3
+    if c.path.len() != 2 && !watch && !rewrite { return .Answer(problem(404, "not_found")) }
+    let .Some(about) = about_kind(m, name) else { return .Answer(problem(404, "not_found")) }
+    if post && first == "commands" { return command(m, c, about) }
+    let id = c.params.get("id") ?? ""
+    if id == "" { return bad("say which one, with ?id=") }
+    let stream = "$name/$id"
+    if delete && first == "commands" {
+        if c.who.id == "" { return refused(c.who) }
+        // Only its sender can name it.
+        return .Object { stream: move stream, op: .Unschedule { id: scoped(c) }, first: [] }
+    }
+    if get && (first == "state" || first == "events") {
+        if about.sort == .Decision { return .Answer(problem(404, "not_found")) }
+        // A view asks itself, as it knows its state.
+        if about.sort != .View && !Site.may_read(m, c.who, name, id) { return refused(c.who) }
+        let after = c.params.number("after", 0) ?? return bad("after is not a number")
+        if watch { return .Watch { stream: move stream, after, who: c.who.clone(), state: first == "state" } }
+        let limit = c.params.number("limit", 100) ?? return bad("limit is not a number")
+        let marks = match waits(m, c.params, name) {
+            .Ok(x) => x.clone(), .Err(why) => return bad(why),
+        }
+        let who = Option.Some(c.who.clone())
+        return .Object { stream: move stream, op: if first == "state" { .State { who: move who } } else { .Events { after, limit, who: move who } }, first: move marks }
+    }
+    if rewrite && Site.may_manage(m, c.who) && (c.key == "" || c.key.len() > 200) { return bad("send an Idempotency-Key header of 1 to 200 bytes") }
+    let op: Op = if rewrite { .Rewrite { id: scoped(c), name: c.path[2].clone(), input: c.body.clone() } } else if get && first == "status" { .Status } else if post && first == "poke" { .Poke } else if delete && first == "instances" { .Erase } else { return .Answer(problem(404, "not_found")) }
+    if Site.may_manage(m, c.who) { .Object { stream: move stream, op: move op, first: [] } } else { refused(c.who) }
+}
+
+/// A command id in a space of its own, so that nobody can use up the id of someone else's command, or of one
+/// that a policy, timer or saga will send.
+priv fn scoped(c: Call) -> str { "web:${c.who.id.len()}:${c.who.id}:${c.key}" }
+
+priv fn command<M: Model + Site>(m: M, c: Call, about: About) -> Plan {
+    if about.sort == .View { return .Answer(problem(404, "not_found")) }
+    let id = scoped(c)
+    let stream = match stream_for(m, about.kind, c.body, id) { .Ok(s) => s.clone(), .Err(why) => return bad(why) }
+    // The rest of a saga's commands are the platform's own.
+    if about.sort == .Saga && !(std.json.decode<SagaCommand>(c.body) ?? return bad("the command does not decode")).is_public() { return bad("a saga takes only Start and signals") }
+    if !Site.may_send(m, c.who, about.kind, if about.sort == .Decision { "" } else { id_of(stream) }, c.body) { return refused(c.who) }
+    if c.key == "" || c.key.len() > 200 { return bad("send an Idempotency-Key header of 1 to 200 bytes") }
+    let at = c.params.number("at", 0) ?? return bad("at is not a number")
+    if at > 0 && about.sort == .Decision { return bad("a decision cannot be sent later") }
+    .Object { stream: move stream, first: [], op: if at > 0 {
+        .Schedule { id: move id, command: c.body.clone(), at_ms: at, actor: c.who.id.clone() }
+    } else {
+        .Send { command_id: move id, command: c.body.clone(), actor: c.who.id.clone(), root: "", final: true }
+    } }
+}
+
+/// What to ask before something is read, to answer to `at_least`. `reader` is the projection, or the kind
+/// of view.
+priv fn waits<M: Model>(m: M, p: Params, reader: str) -> Result<Vec<Question>, str> {
+    let out: Vec<Question> = []
+    for mark in p.all_of("at_least") {
+        // An id may have a colon in it.
+        let parts = mark.split(":")
+        let last = parts[parts.len() - 1].clone()
+        if parts.len() < 2 { return .Err("at_least is not STREAM:VERSION") }
+        let version = std.num.parse_u64(last) ?? return .Err("at_least is not STREAM:VERSION")
+        let stream = mark[0..mark.len() - last.len() - 1].clone()
+        let about = about_kind(m, kind_of(stream)) ?? return .Err("at_least: there is no such aggregate")
+        for x in about.consumers {
+            if !(match x.role { .Feed(target) => target == reader, .Projection(_) => x.name == reader, _ => false }) { continue }
+            out.push(Question { stream: stream.clone(), op: .Seen { consumer: x.name.clone(), version } })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn query<M: Model + Site>(m: M, c: Call, name: str) -> Plan {
+    match Site.query(m, c.who, name, c.params) {
+        .Unknown => .Answer(problem(404, "not_found")),
+        .Refused => refused(c.who),
+        .Bad(why) => bad(why),
+        .Read { projection, statement } => match waits(m, c.params, projection) {
+            .Ok(first) => .Read { statement: statement.clone(), first: first.clone() }, .Err(why) => bad(why),
+        },
+    }
+}

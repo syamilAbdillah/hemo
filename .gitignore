@@ -1,10 +1,7 @@
 .blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
+.wrangler/
+node_modules/
+dist/
+*.wasm
 *.o
-*.obj
-/examples/bank/domain
-audit.log
+.dev.vars

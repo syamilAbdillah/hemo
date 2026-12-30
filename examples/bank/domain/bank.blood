@@ -1,0 +1,40 @@
+/// What the example is made of, and who may do what.
+namespace bank
+
+@derive(Copy)
+pub struct Bank {}
+
+impl hemo.Model for Bank {
+    fn parts(_m: Self, mut p: hemo.Parts) {
+        p.aggregate(account.ACCOUNT)
+        p.view(account.Statement {})
+        p.view(account.Wealth {})
+        p.decision(account.Transfers {})
+        p.aggregate(shop.ORDER)
+        p.saga(shop.Booking {})
+    }
+}
+
+priv fn is_teller(who: hemo.Who) -> bool { who.roles.contains("teller") }
+
+/// A user may move their own account's money, and that is the account with their name. What they may look at is up
+/// to the views. `teller` may do anything.
+impl hemo.Site for Bank {
+    fn may_send(_s: Self, who: hemo.Who, kind: str, id: str, command: str) -> bool {
+        // Half of a transfer.
+        if kind == "account" && (try std.json.decode<account.Command>(command)) is .Ok(.Send { .. } | .Receive { .. }) { return false }
+        if is_teller(who) { return true }
+        if who.id == "" { return false }
+        if kind == "transfer" { return match move (try std.json.decode<account.Transfer>(command)) { .Ok(t) => t.from == who.id, .Err(_) => false } }
+        if kind != "account" || id != who.id { return false }
+        match move (try std.json.decode<account.Command>(command)) { .Ok(.Withdraw { .. }) | .Ok(.Move { .. }) => true, _ => false }
+    }
+    fn may_read(_s: Self, who: hemo.Who, _kind: str, _id: str) -> bool { is_teller(who) }
+    fn may_manage(_s: Self, who: hemo.Who) -> bool { is_teller(who) }
+    fn query(_s: Self, who: hemo.Who, name: str, p: hemo.Params) -> hemo.Query {
+        if name == "total" { return if is_teller(who) { account.summary_of_all() } else { .Refused } }
+        if name != "summary" { return .Unknown }
+        let id = p.get("id") ?? return .Bad("say which one, with ?id=")
+        if is_teller(who) || (who.id != "" && id == who.id) { account.summary_of(id) } else { .Refused }
+    }
+}

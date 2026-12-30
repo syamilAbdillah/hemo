@@ -1,0 +1,313 @@
+/// The part of an object that brings events to views, takes them in, and puts right what was rewritten.
+namespace hemo
+
+/// Views told in one job.
+const VIEWS: u64 = 40
+
+/// Something for one view.
+pub struct Parcel { id: str, items: Vec<Item> }
+
+priv fn parcel_for(mut all: Vec<Parcel>, id: str) -> u64 {
+    for i in 0..all.len() { if all[i].id == id { return i } }
+    all.push(Parcel { id: id.clone(), items: [] })
+    all.len() - 1
+}
+
+/// What a feed makes of `entries`, by view, in the order of the entries. A roll-up only counts if it is `based`.
+pub fn Obj.routes<M: Model>(o: Obj, m: M, consumer: str, move state: Option<str>, entries: Vec<Entry>, based: Option<u64>) -> Result<Vec<Parcel>, str> {
+    let a = answer(m, .Route { kind: o.about.kind.clone(), consumer: consumer.clone(), state: move state, entries: entries.clone() })
+    if a.fault is .Some(why) { return .Err(why.clone()) }
+    let out: Vec<Parcel> = []
+    let j: u64 = 0
+    for r in a.routed {
+        while entries[j].meta.seq < r.seq { j += 1 }
+        if r.id == "" { return .Err("$consumer does not say which view event ${r.seq} is for") }
+        if entries[j].roll_up && based is .Some(b) && b != r.seq { continue }
+        let at = parcel_for(mut out, r.id)
+        let n: u64 = 0
+        for y in out[at].items { if y.seq == r.seq { n += 1 } }
+        out[at].items.push(Item { seq: r.seq, n, event: r.event.clone(), meta: entries[j].meta.clone() })
+    }
+    .Ok(move out)
+}
+
+/// Brings the next events to the views they concern.
+pub fn Obj.feed<M: Model>(mut o: Obj, m: M, i: u64, target: str) needs { Cell } {
+    let name = o.head.cursors[i].name.clone()
+    if o.refresh(m) is .Some(why) { o.trouble(i, why); return }
+    if o.head.cursors[i].fix_from < o.head.cursors[i].fix_to { o.send_fix(i); return }
+    for _ in 0..PAGE / BATCH {
+        let c = o.head.cursors[i].clone()
+        if c.seq >= o.head.version { return }
+        let to = std.num.min<u64>(std.num.max<u64>(c.seq, o.head.floor) + BATCH, o.head.version)
+        let state = c.state.clone()
+        if state is .None && c.seq > o.head.floor {
+            match o.folded(m, .None, 0, c.seq) { .Ok(s) => { state = .Some(s.clone()) }, .Err(why) => { o.trouble(i, why); return } }
+        }
+        let entries = o.news(c.seq, to) ?? { o.trouble(i, "an event after ${c.seq} does not decode"); return }
+        let all = match move o.routes(m, name, state.clone(), entries, .None) { .Ok(x) => move x, .Err(why) => { o.trouble(i, why); return } }
+        if all.len() == 0 {
+            let after: Option<str> = .None
+            if to < o.head.version {
+                match o.folded(m, state.clone(), if state is .Some(_) { c.seq } else { 0 }, to) { .Ok(s) => { after = .Some(s.clone()) }, .Err(why) => { o.trouble(i, why); return } }
+            }
+            o.head.cursors[i] = Cursor { seq: to, state: move after, based: if c.seq < o.head.floor { o.head.floor + 1 } else { c.based }, ..c }
+            continue
+        }
+        let ask: Vec<Question> = []
+        for p in all {
+            o.remember(i, p.id)
+            ask.push(Question { stream: "$target/${p.id}", op: .Take { source: o.sender(), gen: o.head.gen, seq: to, items: p.items.clone() } })
+        }
+        o.jobs.push(Job { lane: "consumer:$name", task: .Feed { name: name.clone(), gen: o.head.gen, from: c.seq, to }, work: .Ask(move ask) })
+        return
+    }
+    if o.head.cursors[i].seq < o.head.version { o.more = true }
+}
+
+/// Notes that a view has something from here, for when this instance is erased.
+pub fn Obj.remember(mut o: Obj, i: u64, id: str) needs { Cell } {
+    let name = o.head.cursors[i].name.clone()
+    let key = "V/$name/$id"
+    if Cell.get(o.stream, key) is .Some(_) { return }
+    Cell.put(o.stream, key, "1")
+    Cell.put(o.stream, "v/$name/${o.head.cursors[i].views}", id)
+    o.head.cursors[i].views += 1
+}
+
+pub fn Obj.send_fix(mut o: Obj, i: u64) needs { Cell } {
+    let c = o.head.cursors[i].clone()
+    let json = Cell.get(o.stream, "x/${c.name}/${c.fix_from}") ?? { o.trouble(i, "a correction is missing"); return }
+    let ask = std.json.decode<Question>(json) ?? { o.trouble(i, "a correction does not decode"); return }
+    o.jobs.push(Job { lane: "consumer:${c.name}", task: .Fix { name: c.name.clone(), n: c.fix_from }, work: .Ask([move ask]) })
+}
+
+/// Takes everything back from the views, a few at a time.
+pub fn Obj.unfeed(mut o: Obj, i: u64, target: str) needs { Cell } {
+    let c = o.head.cursors[i].clone()
+    if c.erased { return }
+    if c.fix_from < c.fix_to { o.send_fix(i); return }
+    let ask: Vec<Question> = []
+    // `step` has no other use in a feed.
+    for n in c.step..std.num.min<u64>(c.step + VIEWS, c.views) {
+        if Cell.get(o.stream, "v/${c.name}/$n") is .Some(id) { ask.push(Question { stream: "$target/$id", op: .Fix { source: o.sender(), gen: std.i64.MAX.to_u64(), seq: 0, items: [], all: true } }) }
+    }
+    if ask.len() == 0 { o.head.cursors[i].erased = true; return }
+    o.jobs.push(Job { lane: "consumer:${c.name}", task: .Unfed { name: c.name.clone(), from: c.step, to: std.num.min<u64>(c.step + VIEWS, c.views) }, work: .Ask(move ask) })
+}
+
+/// Takes in what a source has for this view. What it has already it lets pass.
+pub fn Obj.take<M: Model>(mut o: Obj, m: M, source: str, gen: u64, seq: u64, items: Vec<Item>) -> Option<Reply> needs { Cell } {
+    let fed = o.fed(source)
+    if gen < fed.gen { return .Some(problem(409, "busy", "$source was rewritten since")) }
+    if seq <= fed.seq { return .None }
+    if o.refresh(m) is .Some(why) { return .Some(problem(500, "failed", why)) }
+    let entries: Vec<Entry> = []
+    for x in items {
+        if x.seq <= fed.seq { continue }
+        let meta = Meta { stream: o.stream.clone(), seq: o.head.version + entries.len() + 1, ..x.meta.clone() }
+        entries.push(Entry { meta: move meta, event: x.event.clone(), from: .Some(From { source: source.clone(), seq: x.seq, n: x.n }) })
+    }
+    let a = answer(m, .Fold { kind: o.about.kind.clone(), state: .Some(o.head.state.clone()), entries: entries.clone() })
+    if a.fault is .Some(why) { return .Some(problem(500, "failed", why)) }
+    o.record(entries, a.text)
+    Cell.put(o.stream, "f/$source", std.json.encode<Fed>(Fed { seq, gen }))
+    .None
+}
+
+pub fn Obj.fed(o: Obj, source: str) -> Fed needs { Cell } {
+    let json = Cell.get(o.stream, "f/$source") ?? return Fed { seq: 0, gen: 0 }
+    std.json.decode<Fed>(json) ?? Fed { seq: 0, gen: 0 }
+}
+
+/// Changes, removes or adds entries a source has given this view. Says what is wrong if it cannot.
+pub fn Obj.fix<M: Model>(mut o: Obj, m: M, source: str, gen: u64, upto: u64, items: Vec<Item>, all: bool) -> Option<str> needs { Cell } {
+    let fed = o.fed(source)
+    if gen <= fed.gen { return .None }
+    let old = o.entries(0, o.head.version) ?? return .Some("the history of ${o.stream} does not decode")
+    let new: Vec<Entry> = []
+    let found: Vec<(u64, u64)> = []
+    for x in old {
+        let y = x.clone()
+        if x.from is .Some(f) && f.source == source {
+            if all { y.event = "" }
+            for z in items { if z.seq == f.seq && z.n == f.n { y.event = z.event.clone(); found.push((z.seq, z.n)) } }
+        }
+        new.push(move y)
+    }
+    // What this view did not have goes to the end. What the source has yet to bring comes later.
+    let seq = std.num.max<u64>(fed.seq, upto)
+    let version = o.head.version
+    for z in items {
+        if z.event == "" || z.seq > seq || found.contains((z.seq, z.n)) { continue }
+        version += 1
+        new.push(Entry { meta: Meta { stream: o.stream.clone(), seq: version, ..z.meta.clone() }, event: z.event.clone(), from: .Some(From { source: source.clone(), seq: z.seq, n: z.n }) })
+    }
+    if o.replace(m, old, new, version) is .Some(why) { return .Some(why.clone()) }
+    Cell.put(o.stream, "f/$source", std.json.encode<Fed>(Fed { seq, gen }))
+    let empty = true
+    for x in new { if x.event != "" { empty = false } }
+    // Nothing is left of whoever it was about.
+    if empty && all { o.head.erasing = true; o.head.timers = [] }
+    .None
+}
+
+/// Runs a rewrite, once for each id.
+pub fn Obj.rewrite<M: Model>(mut o: Obj, m: M, id: str, name: str, input: str) -> Reply needs { Cell } {
+    let digest = std.enc.hex_str(std.hash.blake3(std.bytes.of_str("$name $input")))
+    let done = Reply { status: 200, body: std.json.encode<Sent>(Sent { stream: o.stream.clone(), version: o.head.version }) }
+    if o.head.version == 0 { return problem(404, "not_found") }
+    if Cell.get(o.stream, "r/rewrite:$id") is .Some(json) {
+        let r = std.json.decode<Receipt>(json) ?? return problem(500, "failed", "a receipt does not decode")
+        return if r.digest == digest { done } else { problem(409, "id_reused") }
+    }
+    let old = o.entries(0, o.head.version) ?? return problem(500, "failed", "the history of ${o.stream} does not decode")
+    let a = answer(m, .Rewrite { kind: o.about.kind.clone(), name: name.clone(), input: input.clone(), entries: old.clone() })
+    if !a.known { return problem(404, "not_found", "no such rewrite") }
+    if a.fault is .Some(why) { return problem(400, "bad_request", why) }
+    let new: Vec<Entry> = []
+    for i in 0..old.len() { new.push(Entry { event: a.events[i].clone(), ..old[i].clone() }) }
+    if o.replace(m, old, new, o.head.version) is .Some(why) { return problem(422, "breaks_rule", why) }
+    o.keep("rewrite:$id", Receipt { digest, version: o.head.version, rejected: .None })
+    done
+}
+
+/// Puts `new` in place of `old`, which is the whole history. `new` may have more at the end. Tells everyone
+/// who made something of it. Nothing is changed if it says what is wrong.
+pub fn Obj.replace<M: Model>(mut o: Obj, m: M, old: Vec<Entry>, new: Vec<Entry>, version: u64) -> Option<str> needs { Cell } {
+    let changed: Vec<Entry> = []
+    for i in 0..new.len() { if i >= old.len() || new[i].event != old[i].event { changed.push(new[i].clone()) } }
+    if changed.len() == 0 { return .None }
+    let left = new.clone()
+    left.retain { x => x.event != "" }
+    let a = answer(m, .Fold { kind: o.about.kind.clone(), state: .None, entries: left.clone() })
+    if a.fault is .Some(why) { return .Some(why.clone()) }
+    let broken = answer(m, .Check { kind: o.about.kind.clone(), state: a.text.clone() })
+    if broken.fault is .Some(why) { return .Some(why.clone()) }
+    // What the feeds made of it before, and now. Nothing is written until all of it is known.
+    let fixes: Vec<(u64, str, Vec<Parcel>)> = []
+    let gen = o.head.gen + 1
+    let was = o.head.version
+    for c in o.about.consumers.clone() {
+        for i in 0..o.head.cursors.len() {
+            if o.head.cursors[i].name != c.name { continue }
+            if c.role is .Projection(_) { o.head.cursors[i].redo = o.head.cursors[i].seq > 0 || o.head.cursors[i].mark > 0 || o.head.cursors[i].redo; o.head.cursors[i].trouble = Try {} }
+            if c.role is .Feed(target) {
+                let before = match move o.routes(m, c.name, .None, old, .Some(o.head.cursors[i].based)) { .Ok(x) => move x, .Err(why) => return .Some(why) }
+                let reached = left.clone()
+                reached.retain { x => x.meta.seq <= was }
+                let after = match move o.routes(m, c.name, .None, reached, .Some(o.head.cursors[i].based)) { .Ok(x) => move x, .Err(why) => return .Some(why) }
+                fixes.push((i, target.clone(), differences(before, after)))
+            }
+        }
+    }
+    for x in fixes { o.note_fixes(x.0, x.1, gen, x.2) }
+    for x in changed { Cell.put(o.stream, event_key(x.meta.seq), std.json.encode<Entry>(x)) }
+    o.head.gen = gen
+    o.head.version = version
+    o.head.state = a.text.clone()
+    o.head.state_version = o.about.state_version
+    for c in mut o.head.cursors { c.state = .None }
+    .None
+}
+
+/// What has to be told to turn `before` into `after`.
+priv fn differences(before: Vec<Parcel>, after: Vec<Parcel>) -> Vec<Parcel> {
+    let out: Vec<Parcel> = []
+    for p in before {
+        for x in p.items {
+            let now = ""
+            for q in after { if q.id == p.id { for y in q.items { if y.seq == x.seq && y.n == x.n { now = y.event.clone() } } } }
+            if now != x.event { let at = parcel_for(mut out, p.id); out[at].items.push(Item { event: move now, ..x.clone() }) }
+        }
+    }
+    for q in after {
+        for y in q.items {
+            let had = false
+            for p in before { if p.id == q.id { for x in p.items { if y.seq == x.seq && y.n == x.n { had = true } } } }
+            if !had { let at = parcel_for(mut out, q.id); out[at].items.push(y.clone()) }
+        }
+    }
+    out
+}
+
+/// Every view this feed has told something hears of it, if only that what comes from before does not count.
+pub fn Obj.note_fixes(mut o: Obj, i: u64, target: str, gen: u64, fixes: Vec<Parcel>) needs { Cell } {
+    let name = o.head.cursors[i].name.clone()
+    for p in fixes { o.remember(i, p.id) }
+    for n in 0..o.head.cursors[i].views {
+        let id = Cell.get(o.stream, "v/$name/$n") ?? continue
+        let items: Vec<Item> = []
+        for p in fixes { if p.id == id { items = p.items.clone() } }
+        let ask = Question { stream: "$target/$id", op: .Fix { source: o.sender(), gen, seq: o.head.cursors[i].seq, items: move items, all: false } }
+        Cell.put(o.stream, "x/$name/${o.head.cursors[i].fix_to}", std.json.encode<Question>(ask))
+        o.head.cursors[i].fix_to += 1
+    }
+    o.head.cursors[i].trouble = Try {}
+}
+
+/// Rolls the history up, and lets go of what it stands for once everyone has seen it.
+pub fn Obj.roll<M: Model>(mut o: Obj, m: M) needs { Cell } {
+    let now = o.now_ms
+    if o.head.swept < o.head.floor {
+        let to = std.num.min<u64>(o.head.swept + PAGE, o.head.floor)
+        for seq in o.head.swept + 1..=to { Cell.drop(o.stream, event_key(seq)) }
+        o.head.swept = to
+        if to < o.head.floor { o.more = true }
+        return
+    }
+    let last = std.num.max<u64>(o.head.rolled, 1) - 1
+    if last > o.head.floor {
+        for c in o.about.consumers {
+            for x in o.head.cursors { if x.name == c.name && (x.seq < last || x.redo || x.fix_from < x.fix_to) { return } }
+        }
+        if o.about.archive != "" && o.head.archived < last {
+            let from = std.num.max<u64>(o.head.archived, o.head.floor)
+            let to = std.num.min<u64>(from + PAGE, last)
+            let lines: Vec<str> = []
+            for x in o.entries(from, to) ?? { o.head.rolling.fail(now, "the history does not decode"); return } { lines.push(shown(x)) }
+            o.jobs.push(Job { lane: "archive", task: .Archive(to), work: .Archive { binding: o.about.archive.clone(), key: "${o.sender()}/${from + 1}-$to.jsonl", lines: move lines } })
+            return
+        }
+        o.head.floor = last
+        o.more = true
+        return
+    }
+    if o.head.version - o.head.rolled < o.about.roll_up_after { return }
+    if o.refresh(m) is .Some(why) { o.head.rolling.fail(now, why); return }
+    let a = answer(m, .RollUp { kind: o.about.kind.clone(), state: o.head.state.clone() })
+    if a.fault is .Some(why) { o.head.rolling.fail(now, why); return }
+    if a.events.len() == 0 { return }
+    let id = "roll_up:${o.head.version + 1}"
+    let x = Entry { meta: Meta { stream: o.stream.clone(), seq: o.head.version + 1, at_ms: now, command_id: id.clone(), actor: "roll_up", root: move id }, event: a.events[0].clone(), roll_up: true }
+    for state in [Option<str>.None, Option.Some(o.head.state.clone())] {
+        let b = answer(m, .Fold { kind: o.about.kind.clone(), state: state.clone(), entries: [x.clone()] })
+        if b.fault is .Some(why) { o.head.rolling.fail(now, why); return }
+        if b.text != o.head.state { o.head.rolling.fail(now, "the roll-up loses something: ${b.text} is not ${o.head.state}"); return }
+    }
+    let state = o.head.state.clone()
+    o.record([x], state)
+    o.head.rolled = o.head.version
+    o.head.rolling = Try {}
+}
+
+pub fn Obj.locked_by(o: Obj, tx: str) -> bool { if o.head.lock is .Some(l) { l.tx == tx } else { false } }
+
+/// Lets go. An instance that was only looked at is as if it never was.
+pub fn Obj.unlock(mut o: Obj) {
+    o.head.lock = .None
+    if o.head.version == 0 && o.head.receipts_to == 0 && o.head.armed == 0 { o.gone = true }
+}
+
+/// Records what a decision came to.
+pub fn Obj.commit<M: Model>(mut o: Obj, m: M, events: Vec<str>, command_id: str, actor: str, root: str) -> Option<str> needs { Cell } {
+    if o.refresh(m) is .Some(why) { return .Some(why.clone()) }
+    let ctx = Ctx { stream: o.stream.clone(), id: id_of(o.stream), version: o.head.version, now_ms: o.now_ms, command_id: command_id.clone(), actor: actor.clone() }
+    let entries: Vec<Entry> = []
+    for i in 0..events.len() { entries.push(Entry { meta: meta_for(ctx, i, root), event: events[i].clone() }) }
+    let a = answer(m, .Fold { kind: o.about.kind.clone(), state: .Some(o.head.state.clone()), entries: entries.clone() })
+    if a.fault is .Some(why) { return .Some(why.clone()) }
+    o.record(entries, a.text)
+    o.unlock()
+    .None
+}

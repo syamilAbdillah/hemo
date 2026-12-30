@@ -1,0 +1,7 @@
+/// A bank and a shop.
+Package {
+    name: "bank"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "hemo", caps: [] }]
+}

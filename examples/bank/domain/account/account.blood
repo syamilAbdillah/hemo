@@ -1,0 +1,162 @@
+/// The example domain: a bank account that can never go below zero.
+namespace account
+
+@derive(Copy, Eq, Hash, Show, std.Json, std.JsonSchema)
+pub enum Status { New, Open, Closed }
+
+/// `funded` stays true once money has ever come in. Only an account that never was can close, so a
+/// refund always finds its account open.
+@derive(Eq, Hash, Show, std.Json, std.JsonSchema)
+pub struct State { pub owner: str, pub status: Status, pub funded: bool, pub balance: u64 }
+
+@derive(Eq, Show, std.Json, std.JsonSchema, hemo.Keyed)
+pub enum Command {
+    Open { id: str, owner: str }
+    /// Where the owner lives. Only encrypted, so that it can be forgotten.
+    Move { id: str, address: hemo.Sealed }
+    Deposit { id: str, amount: u64 }
+    Withdraw { id: str, amount: u64 }
+    /// The two sides of a `Transfer`. Nobody sends them alone.
+    Send { id: str, to: str, amount: u64, memo: str }
+    Receive { id: str, from: str, amount: u64, memo: str }
+    Refund { id: str, amount: u64 }
+    CloseUnfunded { id: str }
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub enum Event {
+    Opened { owner: str }
+    Moved { address: hemo.Sealed }
+    Deposited { amount: u64 }
+    Withdrew { amount: u64 }
+    Sent { to: str, amount: u64, memo: str }
+    Received { from: str, amount: u64, memo: str }
+    Refunded { amount: u64 }
+    ClosedUnfunded
+    /// Stands for everything before it.
+    BroughtForward { state: State }
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum Rejection {
+    AlreadyOpen
+    /// The address was sealed for somebody else, whose wish to be forgotten would not reach it.
+    NotTheOwner
+    NotOpen
+    InvalidAmount
+    Insufficient { balance: u64 }
+    Funded
+}
+
+@derive(Copy)
+pub struct Account {}
+
+pub const ACCOUNT: hemo.Of<Account, State, Command, Event, Rejection> = hemo.Of<Account, State, Command, Event, Rejection> { it: Account {} }
+
+impl hemo.Aggregate<State, Command, Event, Rejection> for Account {
+    fn kind(_a: Self) -> str { "account" }
+    fn initial(_a: Self) -> State { State { owner: "", status: .New, funded: false, balance: 0 } }
+    fn decide(_a: Self, s: State, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> {
+        match c {
+            .Open { owner, .. } => if s.status is .New { .Ok([Event.Opened { owner: owner.clone() }]) } else { .Err(.AlreadyOpen) },
+            _ if !(s.status is .Open) => .Err(.NotOpen),
+            .Move { address, .. } => if address.subject == s.owner { .Ok([Event.Moved { address: address.clone() }]) } else { .Err(.NotTheOwner) },
+            .Deposit { amount, .. } => match no_credit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Deposited { amount }]) },
+            .Receive { from, amount, memo, .. } => match no_credit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Received { from: from.clone(), amount, memo: memo.clone() }]) },
+            .Refund { amount, .. } => match no_credit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Refunded { amount }]) },
+            .Withdraw { amount, .. } => match no_debit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Withdrew { amount }]) },
+            .Send { to, amount, memo, .. } => match no_debit(s, amount) { .Some(r) => .Err(r), .None => .Ok([Event.Sent { to: to.clone(), amount, memo: memo.clone() }]) },
+            .CloseUnfunded(_) => if s.funded { .Err(.Funded) } else { .Ok([Event.ClosedUnfunded]) },
+        }
+    }
+    fn evolve(_a: Self, s: State, e: Event, _m: hemo.Meta) -> State {
+        let s = s.clone()
+        match e {
+            .Opened(owner) => { s.owner = owner.clone(); s.status = .Open }
+            .Moved(_) => ()
+            .Deposited(amount) | .Received { amount, .. } => { s.funded = true; s.balance += amount }
+            .Refunded(n) => { s.balance += n }
+            .Withdrew(amount) | .Sent { amount, .. } => { s.balance -= amount }
+            .ClosedUnfunded => { s.status = .Closed }
+            .BroughtForward(state) => { s = state.clone() }
+        }
+        s
+    }
+    fn invariant(_a: Self, s: State) -> Option<str> {
+        if !(s.status is .Open) && (s.funded || s.balance > 0) { .Some("an account that is not open has had money") } else { .None }
+    }
+    fn transition(_a: Self, before: State, after: State) -> Option<str> {
+        if before.status is .Closed && !(after.status is .Closed) { .Some("a closed account opened again") } else { .None }
+    }
+    fn roll_up(_a: Self, s: State) -> Option<Event> { .Some(Event.BroughtForward { state: s.clone() }) }
+    fn roll_up_after(_a: Self) -> u64 { 200 }
+    fn archive(_a: Self) -> str { "ARCHIVE" }
+}
+
+priv fn no_credit(s: State, n: u64) -> Option<Rejection> {
+    if n == 0 || n > std.u64.MAX - s.balance { .Some(.InvalidAmount) } else { .None }
+}
+
+priv fn no_debit(s: State, n: u64) -> Option<Rejection> {
+    if n == 0 { .Some(.InvalidAmount) } else if n > s.balance { .Some(.Insufficient { balance: s.balance }) } else { .None }
+}
+
+/// Everyone who hears of an account's events.
+impl hemo.Subscribers<State, Command, Event> for Account {
+    fn wire(_a: Self, mut w: hemo.Wire<State, Command, Event>) {
+        w.projection(Summaries {})
+        w.feed(ToStatement {}, hemo.view(Statement {}))
+        w.feed(ToWealth {}, hemo.view(Wealth {}))
+        w.policy(Unfunded {}, ACCOUNT)
+        w.queue("audit", "AUDIT")
+        w.rewrite(ForgetMemos {})
+    }
+}
+
+/// Money from one account to another: out of one and into the other at the same moment, or not at all.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct Transfer { pub from: str, pub to: str, pub amount: u64, pub memo: str = "" }
+
+@derive(Copy)
+pub struct Transfers {}
+
+impl hemo.Decision<Transfer, Rejection> for Transfers {
+    fn kind(_d: Self) -> str { "transfer" }
+    fn reads(_d: Self, c: Transfer, mut r: hemo.Reads) { r.add(ACCOUNT, c.from); r.add(ACCOUNT, c.to) }
+    fn decide(_d: Self, mut t: hemo.Together, c: Transfer, _ctx: hemo.Ctx) -> Result<(), Rejection> {
+        t.send(ACCOUNT, Command.Send { id: c.from.clone(), to: c.to.clone(), amount: c.amount, memo: c.memo.clone() })?
+        t.send(ACCOUNT, Command.Receive { id: c.to.clone(), from: c.from.clone(), amount: c.amount, memo: c.memo.clone() })
+    }
+}
+
+/// Empties every memo to or from an account, or all of them if that is empty.
+@derive(Copy)
+pub struct ForgetMemos {}
+
+impl hemo.Rewrite<Event, str> for ForgetMemos {
+    fn name(_r: Self) -> str { "forget-memos" }
+    fn change(_r: Self, e: Event, _m: hemo.Meta, with: str) -> hemo.Change<Event> {
+        match e {
+            .Sent { to, amount, memo } if memo != "" && (with == "" || with == to) => .To(Event.Sent { to: to.clone(), amount, memo: "" }),
+            .Received { from, amount, memo } if memo != "" && (with == "" || with == from) => .To(Event.Received { from: from.clone(), amount, memo: "" }),
+            _ => .Keep,
+        }
+    }
+}
+
+pub const FUND_WITHIN_MS: u64 = 86_400_000
+
+/// Closes an account that gets no money within a day.
+@derive(Copy)
+pub struct Unfunded {}
+
+impl hemo.Policy<Event, Command, Rejection, Command> for Unfunded {
+    fn name(_p: Self) -> str { "unfunded" }
+    fn react(_p: Self, e: Event, m: hemo.Meta) -> Vec<hemo.Step<Command>> {
+        match e {
+            .Opened(_) => [hemo.Step<Command>.After { id: "close", delay_ms: FUND_WITHIN_MS, command: Command.CloseUnfunded { id: m.id() } }],
+            .Deposited(_) | .Received { .. } => [hemo.Step<Command>.Cancel("close")],
+            _ => [],
+        }
+    }
+}

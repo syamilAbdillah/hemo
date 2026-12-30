@@ -1,8 +1,4 @@
 Workspace {
-    members: ["fdb", "hemo", "hemo_s3", "hemo_web", "examples/bank"]
-    grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-    ]
+    toolchain: "0.0.26"
+    members: ["hemo", "hemo_worker", "examples/bank/domain", "examples/bank/wasm"]
 }

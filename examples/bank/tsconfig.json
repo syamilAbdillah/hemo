@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "strict": true, "noEmit": true, "target": "es2024", "module": "nodenext", "moduleResolution": "nodenext", "lib": ["es2024", "dom"], "types": [] },
+  "files": ["test/client.ts"]
+}

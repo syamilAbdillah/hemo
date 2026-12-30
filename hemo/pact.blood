@@ -1,0 +1,164 @@
+/// The object of one decision: takes the instances, decides, writes it down, and tells them.
+namespace hemo
+
+/// How long an answer that is not final can be asked for.
+const SHORT_MS: u64 = 15_000
+/// When to look whether a job was lost. Others wait meanwhile.
+const LOST_PACT_MS: u64 = 2000
+
+@derive(Eq, Show, std.Json)
+priv enum Phase {
+    /// Taking the instances, in order.
+    Holding
+    /// It is decided. `left` have yet to hear of it.
+    Telling
+    /// All is done. `reply` is the answer.
+    Done
+}
+
+@derive(Eq, Show, std.Json)
+priv struct Pact {
+    tx: str
+    command_id: str
+    command: str
+    digest: str
+    actor: str
+    root: str
+    phase: Phase
+    streams: Vec<str>
+    held: Vec<Held>
+    /// False once it is known that nothing is to be recorded.
+    commits: bool
+    left: Vec<str>
+    status: u16
+    body: str
+    trouble: Try
+    /// When it can be forgotten.
+    until_ms: u64
+}
+
+pub fn run_pact<M: Model>(m: M, kind: str, stream: str, now_ms: u64, op: Op) -> Reply needs { Cell } {
+    let p = match Cell.get(stream, "pact") {
+        .Some(json) => std.json.decode<Pact>(json) ?? return problem(500, "failed", "what is stored about $stream does not decode"),
+        .None => {
+            let .Send { command_id, command, actor, root, .. } = op else { return if op is .Holds { .. } | .Wake | .Poke | .Meet { .. } { Reply { status: 200, body: "false" } } else { problem(404, "not_found", "a decision has no such thing") } }
+            let reads = answer(m, .Reads { kind: kind.clone(), command: command.clone() })
+            if reads.fault is .Some(why) { return problem(400, "bad_request", why) }
+            let streams = reads.streams.clone()
+            if streams.len() == 0 { return problem(400, "bad_request", "it is about no instance") }
+            for x in streams { if id_of(x) == "" { return problem(400, "bad_request", "it does not say which $x") } }
+            streams.sort()
+            Pact {
+                tx: "$stream@$now_ms", command_id: command_id.clone(), command: command.clone(), digest: digest_of(command), actor: actor.clone(), root: if root == "" { command_id.clone() } else { root.clone() },
+                phase: .Holding, streams: move streams, held: [], commits: false, left: [], status: 0, body: "", trouble: Try {}, until_ms: 0,
+            }
+        }
+    }
+    let waiting = problem(423, "locked")
+    match op {
+        .Send { command, .. } => {
+            if p.digest != digest_of(command) { return problem(409, "id_reused") }
+            if p.phase == .Done { return Reply { status: p.status, body: p.body.clone() } }
+        }
+        .Holds { tx, stream: s } => return Reply { status: 200, body: "${tx == p.tx && (p.phase == .Holding || (p.phase == .Telling && p.left.contains(s)))}" },
+        .Done { task, outcome } => p.done(m, kind, now_ms, task, outcome),
+        .Wake | .Poke => { if op is .Poke { p.trouble = Try {} } }
+        .Meet { .. } => return Reply { status: 200, body: "false" },
+        _ => return problem(404, "not_found", "a decision has no such thing"),
+    }
+    if p.phase == .Done && p.until_ms <= now_ms { Cell.wipe(stream); return Reply { status: 200, body: "false", changed: true } }
+    Cell.put(stream, "pact", std.json.encode<Pact>(p))
+    let jobs = if p.trouble.ready_ms <= now_ms { p.jobs(stream) } else { [] }
+    let wake = if p.phase == .Done { p.until_ms } else if jobs.len() == 0 { p.trouble.ready_ms } else { now_ms + LOST_PACT_MS }
+    let reply = if p.phase == .Done { Reply { status: p.status, body: p.body.clone() } } else { move waiting }
+    Reply { changed: true, jobs: move jobs, wake_ms: .Some(wake), ..reply }
+}
+
+priv fn digest_of(command: str) -> str { std.enc.hex_str(std.hash.blake3(std.bytes.of_str(command))) }
+
+priv fn Pact.jobs(p: Pact, stream: str) -> Vec<Job> {
+    let out: Vec<Job> = []
+    if p.phase == .Holding {
+        let n = p.held.len()
+        out.push(Job { lane: "hold:$n", task: .Hold { tx: p.tx.clone(), n }, work: .Ask([Question { stream: p.streams[n].clone(), op: .Hold { tx: p.tx.clone(), by: stream.clone() } }]) })
+    }
+    if p.phase == .Telling {
+        for x in p.left {
+            let op: Op = .Release(p.tx.clone())
+            if p.commits { for h in p.held { if h.stream == x { op = .Commit { tx: p.tx.clone(), events: h.events.clone(), command_id: p.command_id.clone(), actor: p.actor.clone(), root: p.root.clone() } } } }
+            out.push(Job { lane: "tell:$x", task: .Tell { tx: p.tx.clone(), stream: x.clone() }, work: .Ask([Question { stream: x.clone(), op: move op }]) })
+        }
+    }
+    out
+}
+
+priv fn Pact.done<M: Model>(mut p: Pact, m: M, kind: str, now_ms: u64, task: Task, outcome: Outcome) {
+    match task {
+        .Hold { tx, n } => {
+            if tx != p.tx || p.phase != .Holding || n != p.held.len() { return }
+            // Others may wait for what is held already, so it does not insist.
+            let .Answered(r) = outcome else { p.give_up(503, "busy", if outcome is .Failed(why) { why } else { "" }); return }
+            let h = std.json.decode<Held>(r.body) ?? { p.give_up(500, "failed", "what ${p.streams[n]} said does not decode"); return }
+            let same = false
+            for a in answer(m, .About).about { if a.kind == kind_of(h.stream) && a.state_version == h.state_version { same = true } }
+            p.held.push(move h)
+            if !same { p.give_up(503, "busy", "${p.streams[n]} runs other code"); return }
+            if p.held.len() < p.streams.len() { return }
+            p.decide(m, kind, now_ms)
+        }
+        .Tell { tx, stream } => {
+            if tx != p.tx || p.phase != .Telling { return }
+            if outcome is .Failed(why) {
+                // Someone waits for it, so it never waits long itself.
+                p.trouble.fail(now_ms, why)
+                p.trouble.ready_ms = std.num.min<u64>(p.trouble.ready_ms, now_ms + SHORT_MS)
+                return
+            }
+            p.left.retain { x => x != stream }
+            p.trouble = Try {}
+            if p.left.len() == 0 { p.end(now_ms) }
+        }
+        _ => (),
+    }
+}
+
+priv fn Pact.end(mut p: Pact, now_ms: u64) {
+    p.phase = .Done
+    // 200 and 422 are what it came to. Anything else can be tried again with the same id.
+    p.until_ms = now_ms + if p.status == 200 || p.status == 422 { RECEIPT_DAYS * 86_400_000 } else { SHORT_MS }
+    p.held = []
+    p.command = ""
+}
+
+/// Lets go of everything, and answers with a problem.
+priv fn Pact.give_up(mut p: Pact, status: u16, error: str, why: str) {
+    let r = problem(status, error, why)
+    p.answer_with(r.status, r.body)
+}
+
+priv fn Pact.answer_with(mut p: Pact, status: u16, body: str) {
+    p.status = status
+    p.body = body.clone()
+    p.phase = .Telling
+    // Also the one that did not answer: it may have heard.
+    p.left = p.streams.clone()
+}
+
+priv fn Pact.decide<M: Model>(mut p: Pact, m: M, kind: str, now_ms: u64) {
+    let ctx = Ctx { stream: "", id: p.command_id.clone(), version: 0, now_ms, command_id: p.command_id.clone(), actor: p.actor.clone() }
+    let a = answer(m, .Together { kind: kind.clone(), command: p.command.clone(), held: p.held.clone(), ctx })
+    if a.fault is .Some(why) { p.give_up(500, "failed", why); return }
+    if a.rejected is .Some(json) {
+        let r = Problem { error: "rejected", rejection: .Some(json.clone()) }.reply(422)
+        p.answer_with(r.status, r.body)
+        return
+    }
+    let all: Vec<At> = []
+    for i in 0..p.held.len() {
+        p.held[i].events = std.json.decode<Vec<str>>(a.events[i]) ?? []
+        p.held[i].state = ""
+        all.push(At { stream: p.held[i].stream.clone(), version: p.held[i].version + p.held[i].events.len() })
+    }
+    p.commits = true
+    p.answer_with(200, std.json.encode<Sent>(Sent { stream: all[0].stream.clone(), version: all[0].version, all: all.clone() }))
+}

@@ -1,0 +1,95 @@
+namespace account
+
+const M: Accounts = Accounts {}
+
+priv fn send(mut l: hemo.Local, id: str, c: Command) -> Result<u64, hemo.SendError<Rejection>> needs { hemo.Cell } { l.send(M, ACCOUNT, id, c) }
+
+/// Account `a` with 70.
+priv fn seeded() -> hemo.Local needs { hemo.Cell } {
+    let l = hemo.local()
+    let _ = send(mut l, "c1", Command.Open { id: "a", owner: "ann" })
+    let _ = send(mut l, "c2", dep(100))
+    let _ = send(mut l, "c3", wd(30))
+    l
+}
+
+priv fn balance(mut l: hemo.Local, id: str) -> u64 needs { hemo.Cell } { l.state(M, ACCOUNT, id).balance }
+
+test "a retried command is decided once" {
+    provide { hemo.Cell.Memory } {
+        let l = hemo.local()
+        assert send(mut l, "c1", Command.Open { id: "a", owner: "ann" }) is .Ok(1)
+        assert send(mut l, "c2", dep(100)) is .Ok(2)
+        assert send(mut l, "c2", dep(100)) is .Ok(2)
+        assert send(mut l, "c2", dep(999)) is .Err(.Refused { status: 409, .. })
+        assert send(mut l, "c3", wd(101)) is .Err(.Rejected(.Insufficient { balance: 100 }))
+        assert send(mut l, "c4", dep(1)) is .Ok(3)
+        // A rejection is final too, even if it would succeed by now.
+        assert send(mut l, "c3", wd(101)) is .Err(.Rejected(.Insufficient { balance: 100 }))
+    }
+}
+
+test "a projection gets each movement once" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        l.settle(M)
+        l.settle(M)
+        assert l.sql.len() == 2 && l.sql[0].args == [hemo.text("a"), hemo.Arg.Int(100), hemo.Arg.Int(0)] && l.sql[1].args[2] == .Int(30)
+        assert l.messages.len() == 3 && l.messages[0].contains("\"seq\":1") && l.messages[0].contains("\"event\":{\"Opened\"")
+    }
+}
+
+priv fn transfer(mut l: hemo.Local, id: str, to: str, amount: u64) -> Result<u64, hemo.SendError<Rejection>> needs { hemo.Cell } {
+    l.send(M, hemo.together(Transfers {}), id, Transfer { from: "a", to: to.clone(), amount, memo: "rent" })
+}
+
+test "a transfer is on both accounts or on none, and in what people see" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        let _ = send(mut l, "b1", Command.Open { id: "b", owner: "bob" })
+        assert transfer(mut l, "t1", "b", 50) is .Ok(4)
+        assert transfer(mut l, "t2", "nobody", 20) is .Err(.Rejected(.NotOpen)) && transfer(mut l, "t3", "b", 21) is .Err(.Rejected(.Insufficient { balance: 20 }))
+        assert balance(mut l, "a") == 20 && balance(mut l, "b") == 50
+        l.settle(M)
+        assert l.state(M, hemo.view(Statement {}), "a") == Page { owner: "ann", open: true, balance: 20, movements: 3, address: .None }
+        assert l.state(M, hemo.view(Wealth {}), "bob").sum == 50
+        assert l.call(M, "account/a", .Rewrite { id: "1", name: "forget-memos", input: "\"\"" }).status == 200
+        l.settle(M)
+        assert l.events(M, hemo.view(Statement {}), "a")[3].event == Line.Out { amount: 50, what: "to b: " }
+    }
+}
+
+test "an address is only taken from its owner's hand" {
+    let s = hemo.story(ACCOUNT)
+    s.given([Event.Opened { owner: "ann" }])
+    let at = hemo.Sealed { subject: "ann", sealed: "x" }
+    s.when(Command.Move { id: "a", address: at.clone() })
+    s.then([Event.Moved { address: move at }])
+    s.when(Command.Move { id: "a", address: hemo.Sealed { subject: "bob", sealed: "x" } })
+    s.rejected(Rejection.NotTheOwner)
+}
+
+test "only an account that never got money closes after a day" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        let _ = send(mut l, "b1", Command.Open { id: "b", owner: "bob" })
+        l.settle(M)
+        l.now_ms += FUND_WITHIN_MS - 1
+        l.settle(M)
+        assert l.state(M, ACCOUNT, "b").status is .Open
+        l.now_ms += 1
+        l.settle(M)
+        assert l.state(M, ACCOUNT, "b").status is .Closed
+        assert l.state(M, ACCOUNT, "a").status is .Open
+    }
+}
+
+test "a story reads like one" {
+    let s = hemo.story(ACCOUNT)
+    s.given([Event.Opened { owner: "ann" }, Event.Deposited { amount: 10 }])
+    s.when(wd(4))
+    s.then([Event.Withdrew { amount: 4 }])
+    s.when(wd(7))
+    s.rejected(Rejection.Insufficient { balance: 6 })
+    s.holds(State { owner: "ann", status: .Open, funded: true, balance: 6 })
+}

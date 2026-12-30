@@ -1,0 +1,91 @@
+/// What people see of accounts.
+namespace account
+
+/// An account, line by line.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub enum Line {
+    Opened { owner: str }
+    Address { address: hemo.Sealed }
+    In { amount: u64, what: str }
+    Out { amount: u64, what: str }
+    Closed
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct Page { pub owner: str, pub open: bool, pub balance: u64, pub movements: u64, pub address: Option<hemo.Sealed> }
+
+@derive(Copy)
+pub struct Statement {}
+
+impl hemo.View<Page, Line> for Statement {
+    fn kind(_v: Self) -> str { "statement" }
+    fn initial(_v: Self) -> Page { Page { owner: "", open: false, balance: 0, movements: 0, address: .None } }
+    fn evolve(_v: Self, s: Page, e: Line, _m: hemo.Meta) -> Page {
+        let s = s.clone()
+        match e {
+            .Opened(owner) => { s.owner = owner.clone(); s.open = true }
+            .Address(address) => { s.address = .Some(address.clone()) }
+            .In { amount, .. } => { s.balance += amount; s.movements += 1 }
+            .Out { amount, .. } => { s.balance -= amount; s.movements += 1 }
+            .Closed => { s.open = false }
+        }
+        s
+    }
+    fn may_read(_v: Self, who: hemo.Who, _id: str, s: Page) -> bool { who.roles.contains("teller") || (who.id != "" && who.id == s.owner) }
+}
+
+@derive(Copy)
+pub struct ToStatement {}
+
+impl hemo.Feed<State, Event, Line> for ToStatement {
+    fn name(_f: Self) -> str { "to_statement" }
+    fn route(_f: Self, e: Event, _s: State, m: hemo.Meta) -> Vec<(str, Line)> {
+        let lines: Vec<Line> = match e {
+            .Opened(owner) => [Line.Opened { owner: owner.clone() }],
+            .Moved(address) => [Line.Address { address: address.clone() }],
+            .Deposited(amount) => [Line.In { amount, what: "deposit" }],
+            .Withdrew(amount) => [Line.Out { amount, what: "withdrawal" }],
+            .Sent { to, amount, memo } => [Line.Out { amount, what: "to $to: $memo" }],
+            .Received { from, amount, memo } => [Line.In { amount, what: "from $from: $memo" }],
+            .Refunded(amount) => [Line.In { amount, what: "refund" }],
+            .ClosedUnfunded => [Line.Closed],
+            .BroughtForward(s) => [Line.Opened { owner: s.owner.clone() }, Line.In { amount: s.balance, what: "brought forward" }],
+        }
+        let out: Vec<(str, Line)> = []
+        for x in lines { out.push((m.id(), x.clone())) }
+        out
+    }
+}
+
+/// Everything somebody has.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct Total { pub account: str, pub balance: u64 }
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct Totals { pub accounts: Vec<Total>, pub sum: u64 }
+
+@derive(Copy)
+pub struct Wealth {}
+
+impl hemo.View<Totals, Total> for Wealth {
+    fn kind(_v: Self) -> str { "wealth" }
+    fn initial(_v: Self) -> Totals { Totals { accounts: [], sum: 0 } }
+    fn evolve(_v: Self, s: Totals, e: Total, _m: hemo.Meta) -> Totals {
+        let all = s.accounts.clone()
+        all.retain { x => x.account != e.account }
+        all.push(e.clone())
+        let sum: u64 = 0
+        for x in all { sum += x.balance }
+        Totals { accounts: move all, sum }
+    }
+    fn may_read(_v: Self, who: hemo.Who, id: str, _s: Totals) -> bool { who.roles.contains("teller") || (who.id != "" && who.id == id) }
+}
+
+@derive(Copy)
+pub struct ToWealth {}
+
+/// The events do not say whose account it is, or what is on it. The state does.
+impl hemo.Feed<State, Event, Total> for ToWealth {
+    fn name(_f: Self) -> str { "to_wealth" }
+    fn route(_f: Self, e: Event, s: State, m: hemo.Meta) -> Vec<(str, Total)> { if e is .Moved(_) { [] } else { [(s.owner.clone(), Total { account: m.id(), balance: s.balance })] } }
+}

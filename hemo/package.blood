@@ -1,8 +1,7 @@
-/// Event-sourced aggregates, policies and sagas on FoundationDB, and their events delivered at least once.
+/// Event-sourced aggregates, policies, projections and sagas for Cloudflare Durable Objects. All of it pure:
+/// `hemo_worker` is what runs it there.
 Package {
     name: "hemo"
-    version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Random]
-    test_caps: [.Env, .Process, .Stdio, .Scheduler]
-    deps: [Dep { name: "fdb", caps: [.Clock, .Net, .Random] }]
+    version: "0.3.0"
+    caps: []
 }

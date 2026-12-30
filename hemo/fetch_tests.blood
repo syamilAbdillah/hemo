@@ -1,0 +1,66 @@
+/// A policy that calls another system.
+namespace hemo.parcel
+
+@derive(Eq, Show, std.Json, std.JsonSchema, hemo.Keyed)
+priv enum Command { Ship { id: str }, Label { id: str, code: str } }
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv enum Event { Shipped, Labelled { code: str } }
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv struct Parcel { codes: Vec<str> }
+
+@derive(Copy)
+priv struct Parcels {}
+
+const PARCEL: hemo.Of<Parcels, Parcel, Command, Event, hemo.Nothing> = hemo.Of { it: Parcels {} }
+
+impl hemo.Aggregate<Parcel, Command, Event, hemo.Nothing> for Parcels {
+    fn kind(_a: Self) -> str { "parcel" }
+    fn initial(_a: Self) -> Parcel { Parcel { codes: [] } }
+    fn decide(_a: Self, _s: Parcel, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, hemo.Nothing> {
+        match c { .Ship { .. } => .Ok([Event.Shipped]), .Label { code, .. } => .Ok([Event.Labelled { code: code.clone() }]) }
+    }
+    fn evolve(_a: Self, s: Parcel, e: Event, _m: hemo.Meta) -> Parcel {
+        let codes = s.codes.clone()
+        if e is .Labelled(code) { codes.push(code.clone()) }
+        Parcel { codes: move codes }
+    }
+}
+
+impl hemo.Subscribers<Parcel, Command, Event> for Parcels {
+    fn wire(_a: Self, mut w: hemo.Wire<Parcel, Command, Event>) { w.policy(Labels {}, PARCEL) }
+}
+
+@derive(Copy)
+priv struct Labels {}
+
+impl hemo.Policy<Event, Command, hemo.Nothing, Command> for Labels {
+    fn name(_p: Self) -> str { "labels" }
+    fn react(_p: Self, e: Event, _m: hemo.Meta) -> Vec<hemo.Step<Command>> {
+        match e { .Shipped => [hemo.Step<Command>.Fetch(hemo.Request { method: "POST", url: "https://post.example", headers: [], body: "{}" })], _ => [] }
+    }
+    fn answered(_p: Self, _e: Event, m: hemo.Meta, _r: hemo.Request, a: hemo.Response) -> Vec<Command> { [Command.Label { id: m.id(), code: "${a.status} ${a.body}" }] }
+}
+
+@derive(Copy)
+priv struct Post {}
+
+impl hemo.Model for Post { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(PARCEL) } }
+
+test "a policy calls until there is an answer, and the source hears it once" {
+    provide { hemo.Cell.Memory } {
+        let l = hemo.local()
+        assert l.send(Post {}, PARCEL, "s", Command.Ship { id: "x" }) is .Ok(_)
+        // Nobody is there, and it is tried again later.
+        l.crash(Post {})
+        l.settle(Post {})
+        assert l.state(Post {}, PARCEL, "x").codes == []
+        l.now_ms += 3_600_000
+        l.settle_with(Post {}) { r => if r.url == "https://post.example" { .Answered(hemo.Response { status: 404, body: "no" }) } else { .Failed("who?") } }
+        assert l.state(Post {}, PARCEL, "x").codes == ["404 no"]
+        l.now_ms += 3_600_000
+        l.settle(Post {})
+        assert l.events(Post {}, PARCEL, "x").len() == 2
+    }
+}

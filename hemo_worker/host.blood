@@ -1,0 +1,76 @@
+/// The way in and out of WebAssembly. `hemo.js` is the other side.
+///
+/// A program is one export, which its own package has to write, and to list in its `ffi`:
+///
+/// ```
+/// @export("hemo_call") pub fn call(size: u32) { provide { hemo_worker.Host, hemo_worker.Durable } { hemo_worker.serve(Bank {}, size) } }
+/// ```
+namespace hemo_worker
+
+/// Every call is over before the next one starts, and the object it is about is the host's to know.
+pub extern service Host {
+    fn input(mut out: [u8]) -> () = "hemo_input"
+    fn output(answer: [u8]) -> () = "hemo_output"
+    /// The size of a value, or -1. `take` then copies it.
+    fn get(key: [u8]) -> i32 = "hemo_get"
+    fn take(mut out: [u8]) -> () = "hemo_take"
+    fn put(key: [u8], value: [u8]) -> () = "hemo_put"
+    fn drop(key: [u8]) -> () = "hemo_drop"
+    fn wipe() -> () = "hemo_wipe"
+}
+
+pub layer Durable: hemo.Cell needs { Host } {
+    fn get(_stream: str, key: str) -> Option<str> {
+        let size = Host.get(std.bytes.of_str(key))
+        if size < 0 { return .None }
+        let out: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+        Host.take(mut out)
+        .Some(std.text.from_utf8_lossy(out))
+    }
+    fn put(_stream: str, key: str, value: str) -> () { Host.put(std.bytes.of_str(key), std.bytes.of_str(value)) }
+    fn drop(_stream: str, key: str) -> () { Host.drop(std.bytes.of_str(key)) }
+    fn wipe(_stream: str) -> () { Host.wipe() }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Input {
+    /// Answered with a `Reply`.
+    Object { stream: str, now_ms: u64, op: hemo.Op }
+    /// Answered with a `Plan`.
+    Call { call: hemo.Call }
+    /// Answered with a `Setup`.
+    Setup
+    /// Answered with a `hemo.Contract` for each kind.
+    Contract
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Setup {
+    /// The statements that make every projection's tables.
+    pub tables: Vec<str>
+    /// The projections and feeds, which get history from before they were deployed.
+    pub history: Vec<str>
+}
+
+/// Answers one call from the host.
+pub fn serve<M: hemo.Model + hemo.Site>(m: M, size: u32) needs { Host, hemo.Cell } {
+    let raw: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    Host.input(mut raw)
+    let out = match move (try std.json.decode<Input>(std.text.from_utf8_lossy(raw))) {
+        .Err(_) => std.json.encode<hemo.Reply>(hemo.problem(400, "bad_request", "the call does not decode")),
+        .Ok(.Object { stream, now_ms, op }) => std.json.encode<hemo.Reply>(hemo.run_object(m, stream, now_ms, op)),
+        .Ok(.Call(c)) => std.json.encode<hemo.Plan>(hemo.route(m, c)),
+        .Ok(.Setup) => {
+            let x = Setup { tables: [], history: [] }
+            for a in hemo.answer(m, .About).about {
+                for c in a.consumers {
+                    if c.role is .Projection(tables) { for t in tables { x.tables.push(t.clone()) } }
+                    if c.role is .Projection(_) | .Feed(_) { x.history.push(c.name.clone()) }
+                }
+            }
+            std.json.encode<Setup>(x)
+        }
+        .Ok(.Contract) => std.json.encode<Vec<hemo.Contract>>(hemo.answer(m, .Contract).contracts),
+    }
+    Host.output(std.bytes.of_str(out))
+}
