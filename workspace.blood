@@ -1,4 +1,4 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     members: ["hemo", "hemo_worker", "examples/bank/domain", "examples/bank/wasm"]
 }
