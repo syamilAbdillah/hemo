@@ -7,7 +7,7 @@ priv fn send(mut l: hemo.Local, id: str, c: Command) -> Result<u64, hemo.SendErr
 /// Account `a` with 70.
 priv fn seeded() -> hemo.Local needs { hemo.Cell } {
     let l = hemo.local()
-    let _ = send(mut l, "c1", Command.Open { id: "a" })
+    let _ = send(mut l, "c1", Command.Open { id: "a", owner: "ann" })
     let _ = send(mut l, "c2", dep(100))
     let _ = send(mut l, "c3", wd(30))
     l
@@ -18,7 +18,7 @@ priv fn balance(mut l: hemo.Local, id: str) -> u64 needs { hemo.Cell } { l.state
 test "a retried command is decided once" {
     provide { hemo.Cell.Memory } {
         let l = hemo.local()
-        assert send(mut l, "c1", Command.Open { id: "a" }) is .Ok(1)
+        assert send(mut l, "c1", Command.Open { id: "a", owner: "ann" }) is .Ok(1)
         assert send(mut l, "c2", dep(100)) is .Ok(2)
         assert send(mut l, "c2", dep(100)) is .Ok(2)
         assert send(mut l, "c2", dep(999)) is .Err(.Refused { status: 409, .. })
@@ -39,25 +39,40 @@ test "a projection gets each movement once" {
     }
 }
 
-test "a transfer arrives, and comes back when the other account refuses it" {
+priv fn transfer(mut l: hemo.Local, id: str, to: str, amount: u64) -> Result<u64, hemo.SendError<Rejection>> needs { hemo.Cell } {
+    l.send(M, hemo.together(Transfers {}), id, Transfer { from: "a", to: to.clone(), amount, memo: "rent" })
+}
+
+test "a transfer is on both accounts or on none, and in what people see" {
     provide { hemo.Cell.Memory } {
         let l = seeded()
-        let _ = send(mut l, "b1", Command.Open { id: "b" })
-        assert send(mut l, "t1", Command.Transfer { id: "a", to: "b", amount: 50 }) is .Ok(_)
-        assert send(mut l, "t2", Command.Transfer { id: "a", to: "nobody", amount: 20 }) is .Ok(_)
-        assert balance(mut l, "a") == 0
-        l.settle(M)
+        let _ = send(mut l, "b1", Command.Open { id: "b", owner: "bob" })
+        assert transfer(mut l, "t1", "b", 50) is .Ok(4)
+        assert transfer(mut l, "t2", "nobody", 20) is .Err(.Rejected(.NotOpen)) && transfer(mut l, "t3", "b", 21) is .Err(.Rejected(.Insufficient { balance: 20 }))
         assert balance(mut l, "a") == 20 && balance(mut l, "b") == 50
-        // What followed from the transfer still says which command it was, and who acted.
-        let got = l.events(M, ACCOUNT, "b")
-        assert got[1].meta.root == "t1" && got[1].meta.actor == "policy:transfers"
+        l.settle(M)
+        assert l.state(M, hemo.view(Statement {}), "a") == Page { owner: "ann", open: true, balance: 20, movements: 3, address: .None }
+        assert l.state(M, hemo.view(Wealth {}), "bob").sum == 50
+        assert l.call(M, "account/a", .Rewrite { id: "1", name: "forget-memos", input: "\"\"" }).status == 200
+        l.settle(M)
+        assert l.events(M, hemo.view(Statement {}), "a")[3].event == Line.Out { amount: 50, what: "to b: " }
     }
+}
+
+test "an address is only taken from its owner's hand" {
+    let s = hemo.story(ACCOUNT)
+    s.given([Event.Opened { owner: "ann" }])
+    let at = hemo.Sealed { subject: "ann", sealed: "x" }
+    s.when(Command.Move { id: "a", address: at.clone() })
+    s.then([Event.Moved { address: move at }])
+    s.when(Command.Move { id: "a", address: hemo.Sealed { subject: "bob", sealed: "x" } })
+    s.rejected(Rejection.NotTheOwner)
 }
 
 test "only an account that never got money closes after a day" {
     provide { hemo.Cell.Memory } {
         let l = seeded()
-        let _ = send(mut l, "b1", Command.Open { id: "b" })
+        let _ = send(mut l, "b1", Command.Open { id: "b", owner: "bob" })
         l.settle(M)
         l.now_ms += FUND_WITHIN_MS - 1
         l.settle(M)
@@ -71,10 +86,10 @@ test "only an account that never got money closes after a day" {
 
 test "a story reads like one" {
     let s = hemo.story(ACCOUNT)
-    s.given([Event.Opened { id: "a" }, Event.Deposited { amount: 10 }])
+    s.given([Event.Opened { owner: "ann" }, Event.Deposited { amount: 10 }])
     s.when(wd(4))
     s.then([Event.Withdrew { amount: 4 }])
     s.when(wd(7))
     s.rejected(Rejection.Insufficient { balance: 6 })
-    s.holds(State { status: .Open, funded: true, balance: 6 })
+    s.holds(State { owner: "ann", status: .Open, funded: true, balance: 6 })
 }

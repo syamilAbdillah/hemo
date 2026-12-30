@@ -1,17 +1,17 @@
 /// What an object does when things go wrong.
 namespace hemo
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 priv struct Count { n: u64 }
 
 /// `Counter` as first released, and with `version` 2 after its state changed meaning.
 @derive(Copy)
 priv struct Counter { version: u64 = 1, late: bool = false, stubborn: bool = false }
 
-@derive(Eq, Show, std.Json, Keyed)
+@derive(Eq, Show, std.Json, std.JsonSchema, Keyed)
 priv enum Add { Add { id: str, by: u64 } }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 priv enum TooMuch { TooMuch }
 
 impl Aggregate<Count, Add, u64, TooMuch> for Counter {
@@ -23,8 +23,8 @@ impl Aggregate<Count, Add, u64, TooMuch> for Counter {
     fn invariant(_a: Self, s: Count) -> Option<str> { if s.n == 13 { .Some("bad luck") } else { .None } }
 }
 
-impl Subscribers<Add, u64> for Counter {
-    fn wire(a: Self, mut w: Wire<Add, u64>) {
+impl Subscribers<Count, Add, u64> for Counter {
+    fn wire(a: Self, mut w: Wire<Count, Add, u64>) {
         w.projection(Sums { name: "sums" })
         w.policy(Echo { stubborn: a.stubborn }, of(a))
         if a.late { w.projection(Sums { name: "late" }); w.queue("news", "NEWS") }
@@ -203,7 +203,7 @@ priv struct Chat {}
 
 impl Logs<str> for Chat {
     fn name(_l: Self) -> str { "chat" }
-    fn wire(_l: Self, mut w: Wire<Append<str>, str>) { w.queue("readers", "READERS") }
+    fn wire(_l: Self, mut w: Wire<LogState, Append<str>, str>) { w.queue("readers", "READERS") }
 }
 
 const CHAT: Of<Log<Chat>, LogState, Append<str>, str, NoRejection> = Of<Log<Chat>, LogState, Append<str>, str, NoRejection> { it: Log<Chat> { it: Chat {} } }

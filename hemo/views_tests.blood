@@ -1,0 +1,422 @@
+/// Views, decisions, rewrites and roll-ups, by themselves and all at once while things go wrong.
+namespace hemo.purse
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv struct Purse { owner: str, n: u64 }
+
+@derive(Eq, Show, std.Json, std.JsonSchema, hemo.Keyed)
+priv enum Command { Open { id: str, owner: str }, Put { id: str, n: u64, note: str }, Take { id: str, n: u64 }, Give { id: str, owner: str } }
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv enum Event { Opened { owner: str }, Put { n: u64, note: str }, Took { n: u64 }, Given { owner: str }, Rolled { owner: str, n: u64 } }
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+priv enum No { NotOpen, TooLittle, Same }
+
+/// `roll` is `roll_up_after`, `lossy` a roll-up that forgets the owner, `late` a view that is added later.
+@derive(Copy)
+priv struct Purses { roll: u64 = 0, lossy: bool = false, late: bool = false }
+
+priv fn of(a: Purses) -> hemo.Of<Purses, Purse, Command, Event, No> { hemo.Of { it: a } }
+
+impl hemo.Aggregate<Purse, Command, Event, No> for Purses {
+    fn kind(_a: Self) -> str { "purse" }
+    fn initial(_a: Self) -> Purse { Purse { owner: "", n: 0 } }
+    fn decide(_a: Self, s: Purse, c: Command, _ctx: hemo.Ctx) -> Result<Vec<Event>, No> {
+        match c {
+            .Open { owner, .. } => if s.owner == "" { .Ok([Event.Opened { owner: owner.clone() }]) } else { .Err(.Same) },
+            _ if s.owner == "" => .Err(.NotOpen),
+            .Put { n, note, .. } => .Ok([Event.Put { n, note: note.clone() }]),
+            .Take { n, .. } => if n > s.n { .Err(.TooLittle) } else { .Ok([Event.Took { n }]) },
+            .Give { owner, .. } => .Ok([Event.Given { owner: owner.clone() }]),
+        }
+    }
+    fn evolve(_a: Self, s: Purse, e: Event, _m: hemo.Meta) -> Purse {
+        match e {
+            .Opened(owner) | .Given(owner) => Purse { owner: owner.clone(), n: s.n },
+            .Put { n, .. } => Purse { owner: s.owner.clone(), n: s.n + n },
+            // Wraps far around if a rewrite takes away what was spent.
+            .Took(n) => Purse { owner: s.owner.clone(), n: if n > s.n { 987654321 } else { s.n - n } },
+            .Rolled { owner, n } => Purse { owner: owner.clone(), n },
+        }
+    }
+    fn invariant(_a: Self, s: Purse) -> Option<str> { if s.n == 987654321 { .Some("spent what was not there") } else { .None } }
+    fn roll_up(a: Self, s: Purse) -> Option<Event> { .Some(Event.Rolled { owner: if a.lossy { "?" } else { s.owner.clone() }, n: s.n }) }
+    fn roll_up_after(a: Self) -> u64 { a.roll }
+    fn archive(_a: Self) -> str { "OLD" }
+}
+
+impl hemo.Subscribers<Purse, Command, Event> for Purses {
+    fn wire(a: Self, mut w: hemo.Wire<Purse, Command, Event>) {
+        w.feed(ToWealth { name: "to_wealth" }, hemo.view(Wealth {}))
+        w.projection(Rows {})
+        w.rewrite(Forget {})
+        w.rewrite(Drop {})
+        if a.late { w.feed(ToWealth { name: "to_later" }, hemo.view(Later {})) }
+    }
+}
+
+/// What an owner has: the last word on each purse.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv struct Holding { total: u64, puts: u64, notes: Vec<str> }
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv enum Line { In { n: u64, note: str }, Out { n: u64 } }
+
+@derive(Copy)
+priv struct Wealth {}
+
+priv fn add(s: Holding, e: Line) -> Holding {
+    let notes = s.notes.clone()
+    match e {
+        .In { n, note } => { notes.push(note.clone()); Holding { total: s.total + n, puts: s.puts + 1, notes: move notes } }
+        .Out(n) => Holding { total: std.num.max<u64>(s.total, n) - n, puts: s.puts, notes: move notes },
+    }
+}
+
+impl hemo.View<Holding, Line> for Wealth {
+    fn kind(_v: Self) -> str { "wealth" }
+    fn initial(_v: Self) -> Holding { Holding { total: 0, puts: 0, notes: [] } }
+    fn evolve(_v: Self, s: Holding, e: Line, _m: hemo.Meta) -> Holding { add(s, e) }
+    fn may_read(_v: Self, who: hemo.Who, id: str, s: Holding) -> bool { who.id == id && s.total < 1000 }
+    fn wire(_v: Self, mut w: hemo.Wire<Holding, hemo.Nothing, Line>) { w.feed(ToAll {}, hemo.view(Everyone {})) }
+}
+
+@derive(Copy)
+priv struct Later {}
+
+impl hemo.View<Holding, Line> for Later {
+    fn kind(_v: Self) -> str { "later" }
+    fn initial(_v: Self) -> Holding { Holding { total: 0, puts: 0, notes: [] } }
+    fn evolve(_v: Self, s: Holding, e: Line, _m: hemo.Meta) -> Holding { add(s, e) }
+}
+
+/// A view of a view.
+@derive(Copy)
+priv struct Everyone {}
+
+impl hemo.View<Holding, Line> for Everyone {
+    fn kind(_v: Self) -> str { "everyone" }
+    fn initial(_v: Self) -> Holding { Holding { total: 0, puts: 0, notes: [] } }
+    fn evolve(_v: Self, s: Holding, e: Line, _m: hemo.Meta) -> Holding { add(s, e) }
+}
+
+priv struct ToWealth { name: str }
+
+/// The events do not say whose purse it is. The state does.
+impl hemo.Feed<Purse, Event, Line> for ToWealth {
+    fn name(f: Self) -> str { f.name.clone() }
+    fn route(_f: Self, e: Event, s: Purse, _m: hemo.Meta) -> Vec<(str, Line)> {
+        match e {
+            .Put { n, note } => [(s.owner.clone(), Line.In { n, note: note.clone() })],
+            .Rolled { n, .. } => [(s.owner.clone(), Line.In { n, note: "rolled" })],
+            .Took(n) => [(s.owner.clone(), Line.Out { n })],
+            _ => [],
+        }
+    }
+}
+
+priv struct ToAll {}
+
+impl hemo.Feed<Holding, Line, Line> for ToAll {
+    fn name(_f: Self) -> str { "to_all" }
+    fn route(_f: Self, e: Line, _s: Holding, _m: hemo.Meta) -> Vec<(str, Line)> { [("all", e.clone())] }
+}
+
+priv struct Rows {}
+
+impl hemo.Projection<Event> for Rows {
+    fn name(_p: Self) -> str { "rows" }
+    fn tables(_p: Self) -> Vec<str> { [] }
+    fn project(_p: Self, e: Event, m: hemo.Meta) -> Vec<hemo.Stmt> {
+        match e { .Put { n, .. } | .Rolled { n, .. } => [hemo.sql("+", [hemo.text(m.id()), .Int(n)])], _ => [] }
+    }
+    fn erased(_p: Self, id: str) -> Vec<hemo.Stmt> { [hemo.sql("erase", [hemo.text(id)])] }
+}
+
+/// Takes a word out of every note.
+priv struct Forget {}
+
+impl hemo.Rewrite<Event, str> for Forget {
+    fn name(_r: Self) -> str { "forget" }
+    fn change(_r: Self, e: Event, _m: hemo.Meta, i: str) -> hemo.Change<Event> { match e { .Put { n, note } if note.contains(i) => .To(Event.Put { n, note: note.replace(i, "-") }), _ => .Keep } }
+}
+
+priv struct Drop {}
+
+impl hemo.Rewrite<Event, u64> for Drop {
+    fn name(_r: Self) -> str { "drop" }
+    fn change(_r: Self, _e: Event, m: hemo.Meta, i: u64) -> hemo.Change<Event> { if m.seq == i { .Remove } else { .Keep } }
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+priv struct Move { from: str, to: Vec<str>, n: u64 }
+
+/// Takes `n` for each of `to`. All get theirs, or nobody does.
+@derive(Copy)
+priv struct Moving { forgets: bool = false }
+
+impl hemo.Decision<Move, No> for Moving {
+    fn kind(_d: Self) -> str { "move" }
+    fn reads(d: Self, c: Move, mut r: hemo.Reads) { for x in c.to { r.add(of(Purses {}), x) }; if !d.forgets { r.add(of(Purses {}), c.from) } }
+    fn decide(_d: Self, mut t: hemo.Together, c: Move, _ctx: hemo.Ctx) -> Result<(), No> {
+        if c.to.contains(c.from) { return .Err(.Same) }
+        for x in c.to {
+            t.send(of(Purses {}), Command.Put { id: x.clone(), n: c.n, note: "moved" })?
+            t.send(of(Purses {}), Command.Take { id: c.from.clone(), n: c.n })?
+        }
+        .Ok(())
+    }
+}
+
+@derive(Copy)
+priv struct All { it: Purses = Purses {}, moving: Moving = Moving {} }
+
+impl hemo.Model for All {
+    fn parts(m: Self, mut p: hemo.Parts) {
+        p.aggregate(of(m.it))
+        p.view(Wealth {})
+        p.view(Everyone {})
+        if m.it.late { p.view(Later {}) }
+        p.decision(m.moving)
+    }
+}
+
+const M: All = All {}
+
+priv fn go(mut l: hemo.Local, m: All, id: str, c: Command) -> Result<u64, hemo.SendError<No>> needs { hemo.Cell } { l.send(m, of(m.it), id, c) }
+priv fn put(mut l: hemo.Local, m: All, id: str, n: u64, note: str) needs { hemo.Cell } { let _ = go(mut l, m, "put $id $n", Command.Put { id: id.clone(), n, note: note.clone() }) }
+priv fn wealth(mut l: hemo.Local, m: All, id: str) -> Holding needs { hemo.Cell } { l.state(m, hemo.view(Wealth {}), id) }
+priv fn opened(m: All) -> hemo.Local needs { hemo.Cell } {
+    let l = hemo.local()
+    for x in [("p", "ann"), ("q", "bob"), ("r", "ann")] { let _ = go(mut l, m, "open", Command.Open { id: x.0.clone(), owner: x.1.clone() }) }
+    l
+}
+
+test "the model is put together well" { assert hemo.check(M) == [] && hemo.check(All { it: Purses { late: true } }) == [] }
+
+test "a view gets every entry once, through crashes, and feeds another" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        for i in 0..70 { put(mut l, M, "p", i, "a"); if i % 9 == 0 { l.crash(M) } }
+        put(mut l, M, "r", 5, "b")
+        // Bob's from here on.
+        assert go(mut l, M, "g", Command.Give { id: "p", owner: "bob" }) is .Ok(_)
+        put(mut l, M, "p", 500, "c")
+        l.crash(M)
+        l.settle(M)
+        assert wealth(mut l, M, "ann").total == 69 * 70 / 2 + 5 && wealth(mut l, M, "ann").puts == 71
+        assert wealth(mut l, M, "bob") == Holding { total: 500, puts: 1, notes: ["c"] }
+        assert l.state(M, hemo.view(Everyone {}), "all").total == 69 * 70 / 2 + 505
+        let x = l.events(M, hemo.view(Wealth {}), "bob")
+        assert x.len() == 1 && x[0].meta.command_id == "put p 500" && x[0].meta.stream == "wealth/bob" && x[0].meta.seq == 1
+    }
+}
+
+priv fn read(mut l: hemo.Local, id: str, who: str) -> u16 needs { hemo.Cell } { l.call(M, "wealth/$id", .State { who: .Some(hemo.Who { id: who.clone() }) }).status }
+
+test "a view is for whom its state says, and takes no commands" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        put(mut l, M, "p", 1, "a")
+        l.settle(M)
+        assert read(mut l, "ann", "ann") == 200 && read(mut l, "ann", "bob") == 403 && read(mut l, "ann", "") == 401
+        assert l.call(M, "wealth/ann", .Events { after: 0, limit: 9, who: .Some(hemo.Who { id: "bob" }) }).status == 403
+        put(mut l, M, "p", 2000, "a")
+        l.settle(M)
+        assert read(mut l, "ann", "ann") == 403
+        assert l.call(M, "wealth/ann", .Send { command_id: "x", command: "\"None\"", actor: "", root: "", final: true }).status == 404
+    }
+}
+
+test "a view that is added later gets all history, also when that was rolled up" {
+    for roll in [0u64, 20] {
+        provide { hemo.Cell.Memory } {
+            let m = All { it: Purses { roll } }
+            let l = opened(m)
+            for i in 0..100 { put(mut l, m, "p", i, "a"); if i % 30 == 0 { l.settle(m) } }
+            l.settle(m)
+            let new = All { it: Purses { roll, late: true } }
+            let _ = l.call(new, "purse/p", .Meet { expect: ["to_later"] })
+            l.settle(new)
+            put(mut l, new, "p", 1000, "z")
+            l.settle(new)
+            assert l.state(new, hemo.view(Later {}), "ann").total == 4950 + 1000 && wealth(mut l, new, "ann").total == 4950 + 1000
+            // Those that saw the events do not count the roll-up.
+            assert wealth(mut l, new, "ann").puts == 101
+            assert l.call(m, "purse/p", .Meet { expect: ["to_later"] }).status == 409
+        }
+    }
+}
+
+test "a roll-up lets the history go, once it is in the archive, and loses nothing" {
+    provide { hemo.Cell.Memory } {
+        let m = All { it: Purses { roll: 10 } }
+        let l = opened(m)
+        for i in 0..30 { put(mut l, m, "p", i, "a"); l.settle(m) }
+        assert l.state(m, of(m.it), "p") == Purse { owner: "ann", n: 435 }
+        assert hemo.Cell.get("purse/p", "e/1") is .None && l.events(m, of(m.it), "p").len() < 12
+        let kept: u64 = 0
+        for x in l.archived { kept += x.1.len() }
+        assert kept + l.events(m, of(m.it), "p").len() == 1 + 30 + l.archived.len()
+        // The projection starts from the roll-up when its rows have to be made anew.
+        assert l.call(m, "purse/p", .Rewrite { id: "1", name: "forget", input: "\"a\"" }).status == 200
+        l.sql = []
+        l.settle(m)
+        let sum: u64 = 0
+        for s in l.sql { if s.sql == "+" && s.args[1] is .Int(n) { sum += n } }
+        assert l.sql[0].sql == "erase" && sum == 435
+        assert wealth(mut l, m, "ann").total == 435 && wealth(mut l, m, "ann").puts == 30
+    }
+}
+
+test "a roll-up that loses something changes nothing" {
+    provide { hemo.Cell.Memory } {
+        let m = All { it: Purses { roll: 3, lossy: true } }
+        let l = opened(m)
+        for i in 0..6 { put(mut l, m, "p", i, "a") }
+        l.settle(m)
+        assert l.events(m, of(m.it), "p").len() == 7 && l.call(m, "purse/p", .Status).body.contains("loses something")
+    }
+}
+
+test "a rewrite reaches every view and row, and keeps the rules" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        put(mut l, M, "p", 1, "call mom")
+        put(mut l, M, "p", 2, "x")
+        put(mut l, M, "r", 3, "mom again")
+        assert go(mut l, M, "t", Command.Take { id: "p", n: 2 }) is .Ok(_)
+        // Before the first job is done, and again after the answer of some was lost.
+        for i in 0..2 {
+            for id in ["p", "r"] { assert l.call(M, "purse/$id", .Rewrite { id: "1", name: "forget", input: "\"mom\"" }).status == 200 }
+            if i == 0 { l.crash(M) }
+            l.settle(M)
+        }
+        let notes = wealth(mut l, M, "ann").notes
+        notes.sort()
+        assert notes == ["- again", "call -", "x"] && wealth(mut l, M, "ann").total == 4
+        assert !l.call(M, "wealth/ann", .Events { after: 0, limit: 100, who: .None }).body.contains("mom") && !l.call(M, "everyone/all", .Events { after: 0, limit: 100, who: .None }).body.contains("mom")
+        // Without event 3 there is 1, and 2 were taken.
+        assert l.call(M, "purse/p", .Rewrite { id: "2", name: "drop", input: "3" }).status == 422
+        assert l.events(M, of(M.it), "p").len() == 4
+        // Without the last there is more.
+        assert l.call(M, "purse/p", .Rewrite { id: "3", name: "drop", input: "4" }).status == 200
+        l.settle(M)
+        assert l.state(M, of(M.it), "p").n == 3 && wealth(mut l, M, "ann").total == 6 && l.state(M, hemo.view(Everyone {}), "all").total == 6
+        assert l.call(M, "purse/p", .Rewrite { id: "3", name: "drop", input: "2" }).status == 409 && l.call(M, "purse/p", .Rewrite { id: "4", name: "nope", input: "2" }).status == 404
+        put(mut l, M, "p", 9, "more")
+        l.settle(M)
+        assert wealth(mut l, M, "ann").total == 15
+    }
+}
+
+test "a rewrite can move entries to another view" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        put(mut l, M, "p", 1, "a")
+        let _ = go(mut l, M, "g", Command.Give { id: "p", owner: "eve" })
+        put(mut l, M, "p", 2, "b")
+        l.settle(M)
+        assert wealth(mut l, M, "eve").total == 2
+        // She never had it.
+        assert l.call(M, "purse/p", .Rewrite { id: "1", name: "drop", input: "3" }).status == 200
+        l.settle(M)
+        assert wealth(mut l, M, "ann").total == 3 && wealth(mut l, M, "eve").total == 0
+    }
+}
+
+test "who is erased is gone from every view" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        put(mut l, M, "p", 1, "a")
+        put(mut l, M, "r", 10, "b")
+        put(mut l, M, "q", 100, "c")
+        l.settle(M)
+        for id in ["p", "q"] { assert l.call(M, "purse/$id", .Erase).status == 202 }
+        l.crash(M)
+        l.settle(M)
+        l.now_ms += 20_000
+        l.settle(M)
+        assert wealth(mut l, M, "ann") == Holding { total: 10, puts: 1, notes: ["b"] }
+        assert l.state(M, hemo.view(Everyone {}), "all").total == 10
+        for x in ["purse/p", "purse/q", "wealth/bob"] { assert hemo.Cell.get(x, "head") is .None }
+        l.now_ms += 1
+        let _ = go(mut l, M, "again", Command.Open { id: "q", owner: "bob" })
+        put(mut l, M, "q", 5, "c")
+        l.settle(M)
+        assert wealth(mut l, M, "bob").total == 5
+    }
+}
+
+priv fn moved(mut l: hemo.Local, m: All, id: str, from: str, to: Vec<str>, n: u64) -> Result<u64, hemo.SendError<No>> needs { hemo.Cell } {
+    l.send(m, hemo.together(m.moving), id, Move { from: from.clone(), to: to.clone(), n })
+}
+
+test "a decision is recorded everywhere or nowhere, once" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        put(mut l, M, "p", 10, "a")
+        for _ in 0..2 { assert moved(mut l, M, "1", "p", ["q", "r"], 4) is .Ok(4) }
+        assert moved(mut l, M, "2", "p", ["q", "r"], 2) is .Err(.Rejected(.TooLittle))
+        assert moved(mut l, M, "3", "p", ["q", "nobody"], 1) is .Err(.Rejected(.NotOpen))
+        assert moved(mut l, M, "1", "p", ["q"], 4) is .Err(.Refused { status: 409, .. })
+        assert l.state(M, of(M.it), "p").n == 2 && l.state(M, of(M.it), "q").n == 4 && l.state(M, of(M.it), "r").n == 4
+        assert hemo.Cell.get("purse/nobody", "head") is .None
+        l.settle(M)
+        assert wealth(mut l, M, "ann").total == 6 && l.events(M, of(M.it), "p")[2].meta.command_id == "1"
+        let bad = All { moving: Moving { forgets: true } }
+        assert moved(mut l, bad, "4", "p", ["q"], 1) is .Err(.Refused { status: 500, .. })
+        assert moved(mut l, M, "5", "p", ["q"], 1) is .Ok(_)
+    }
+}
+
+test "what a decision has waits, and frees itself if nobody has it" {
+    provide { hemo.Cell.Memory } {
+        let l = opened(M)
+        put(mut l, M, "p", 10, "a")
+        // As from a decision that gave up long ago.
+        assert l.call(M, "purse/p", .Hold { tx: "move/old@1", by: "move/old" }).status == 200
+        assert go(mut l, M, "w", Command.Take { id: "p", n: 1 }) is .Err(.Refused { status: 423, .. })
+        l.now_ms += 5000
+        l.settle(M)
+        assert go(mut l, M, "w", Command.Take { id: "p", n: 1 }) is .Ok(_)
+    }
+}
+
+/// Moving makes nothing and loses nothing, and views and purses agree in the end.
+@derive(Copy)
+priv struct Agree {}
+
+impl hemo.Relation for Agree {
+    fn broken(_r: Self, w: hemo.World) -> Option<str> {
+        if !w.settled { return .None }
+        let sum: u64 = 0
+        for x in w.all(of(Purses {})) { sum += x.1.n }
+        let seen: u64 = 0
+        for x in w.all(hemo.view(Wealth {})) { seen += x.1.total }
+        let last: u64 = 0
+        for x in w.all(hemo.view(Everyone {})) { last += x.1.total }
+        if sum != 60 || seen != 60 || last != 60 { .Some("purses hold $sum, owners $seen, everyone $last") } else { .None }
+    }
+}
+
+test "decisions and views lose nothing while objects die" {
+    let all: Vec<(str, str)> = []
+    for id in ["p", "q", "r"] {
+        // Refused until it is open, so a purse opens with what it gets.
+        all.push(("purse", std.json.encode<Command>(.Open { id: id.clone(), owner: "o$id" })))
+    }
+    let to: Vec<(str, Vec<str>, u64)> = [("p", ["q", "r"], 3), ("q", ["r"], 5), ("r", ["p", "q"], 2), ("q", ["p"], 50), ("r", ["q"], 1)]
+    for x in to { all.push(("move", std.json.encode<Move>(Move { from: x.0.clone(), to: x.1.clone(), n: x.2 }))) }
+    for roll in [0u64, 4] {
+        for seed in 0..40 {
+            provide { hemo.Cell.Memory } {
+                let m = All { it: Purses { roll } }
+                let l = hemo.local()
+                for id in ["p", "q", "r"] { let _ = go(mut l, m, "open", Command.Open { id: id.clone(), owner: "o$id" }); put(mut l, m, id, 20, "s") }
+                let why = l.simulate(m, Agree {}, all, seed); if why is .Some(w) { dbg("roll $roll $w") }; assert why == .None
+            }
+        }
+    }
+}

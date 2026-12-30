@@ -28,12 +28,14 @@ const LAST_RETRY_MS: u64 = 3_600_000
 const PAGE: u64 = 500
 /// Events in one D1 transaction or one Queue batch.
 const BATCH: u64 = 50
+/// How long a decision may hold an instance before the instance asks whether it still does.
+const HOLD_MS: u64 = 5000
 
 @derive(Eq, Show, std.Json)
-priv struct Try { attempts: u64 = 0, ready_ms: u64 = 0, error: str = "" }
+pub struct Try { attempts: u64 = 0, ready_ms: u64 = 0, error: str = "" }
 
 @derive(Eq, Show, std.Json)
-priv struct Cursor {
+pub struct Cursor {
     name: str
     /// The last event it is done with.
     seq: u64
@@ -43,16 +45,34 @@ priv struct Cursor {
     mark: u64 = 0
     /// For a projection: ask D1 whether it still has `mark`.
     check: bool = false
-    /// For a projection of an instance that is being erased: its rows are gone.
+    /// For a projection or feed of an instance that is being erased: what it made is gone.
     erased: bool = false
+    /// For a projection: its events were rewritten, so it starts anew.
+    redo: bool = false
+    /// For a feed: the state after `seq`. `None` if that is the latest, or has to be folded.
+    state: Option<str> = .None
+    /// For a feed: how many views it has told something, and the corrections it has yet to tell.
+    views: u64 = 0
+    /// For a feed: the roll-up it began with, instead of the events that were gone.
+    based: u64 = 0
+    fix_from: u64 = 0
+    fix_to: u64 = 0
     trouble: Try
 }
 
 @derive(Eq, Show, std.Json)
-priv struct Timer { id: str, stream: str, command_id: str, command: str, actor: str, root: str, due_ms: u64, trouble: Try }
+pub struct Timer { id: str, stream: str, command_id: str, command: str, actor: str, root: str, due_ms: u64, trouble: Try }
+
+/// A decision has the instance, so nothing may be recorded but what it says.
+@derive(Eq, Show, std.Json)
+pub struct Lock { tx: str, by: str, since_ms: u64 }
+
+/// How far a source is in a view.
+@derive(Eq, Show, std.Json)
+pub struct Fed { seq: u64, gen: u64 }
 
 @derive(Eq, Show, std.Json)
-priv struct Head {
+pub struct Head {
     /// When it was made. An instance that was erased and came back is another one to those it sends to.
     born_ms: u64
     version: u64
@@ -73,10 +93,19 @@ priv struct Head {
     /// Receipts are numbered, oldest first.
     receipts_from: u64
     receipts_to: u64
+    lock: Option<Lock> = .None
+    /// Counts rewrites, so that what was sent before one is not taken after it.
+    gen: u64 = 0
+    /// The last event that stands for those before it, the last that counts as gone, and the last that is.
+    rolled: u64 = 0
+    floor: u64 = 0
+    swept: u64 = 0
+    archived: u64 = 0
+    rolling: Try = Try {}
 }
 
 @derive(Eq, Show, std.Json)
-priv struct Receipt {
+pub struct Receipt {
     /// Of the command. A command id used for something else must be noticed.
     digest: str
     version: u64
@@ -85,7 +114,7 @@ priv struct Receipt {
 }
 
 @derive(Eq, Show, std.Json)
-priv struct Kept { command_id: str, at_ms: u64 }
+pub struct Kept { command_id: str, at_ms: u64 }
 
 @derive(Eq, Show, std.Json)
 pub enum Op {
@@ -95,19 +124,40 @@ pub enum Op {
     /// Sends `command` to this instance at `at_ms`. The same `id` replaces it while it waits.
     Schedule { id: str, command: str, at_ms: u64, actor: str }
     Unschedule { id: str }
-    State
-    Events { after: u64, limit: u64 }
+    /// With `who`, a view first asks whether it is for them.
+    State { who: Option<Who> }
+    Events { after: u64, limit: u64, who: Option<Who> }
     /// Whether a consumer has handled everything up to `version`.
     Seen { consumer: str, version: u64 }
     /// How far every consumer is, and what goes wrong.
     Status
     Erase
+    /// Runs the rewrite `name`, once for each `id`.
+    Rewrite { id: str, name: str, input: str }
+    /// Meets new consumers. 409 if this code does not have those that are expected yet.
+    Meet { expect: Vec<str> }
+    /// For a view: what a source has for it. Everything up to event `seq` is in it or in what came before.
+    Take { source: str, gen: u64, seq: u64, items: Vec<Item> }
+    /// For a view: what became of entries it has from a source, or that all of them are to go.
+    /// Of what comes up to event `seq`, it now has everything.
+    Fix { source: str, gen: u64, seq: u64, items: Vec<Item>, all: bool }
+    /// A decision wants the instance for itself. Answered with a `Held`.
+    Hold { tx: str, by: str }
+    /// It has decided, and lets go.
+    Commit { tx: str, events: Vec<str>, command_id: str, actor: str, root: str }
+    Release { tx: str }
+    /// Whether the decision `tx` still wants `stream`.
+    Holds { tx: str, stream: str }
     /// Tries everything again now, meets consumers that are new, and compares notes with D1.
     Poke
     /// The alarm.
     Wake
     Done { task: Task, outcome: Outcome }
 }
+
+/// An entry for a view. `event` is empty if it is to go.
+@derive(Eq, Show, std.Json)
+pub struct Item { pub seq: u64, pub n: u64, pub event: str, pub meta: Meta }
 
 /// Which job it was. The host hands it back unread.
 @derive(Eq, Show, std.Json)
@@ -118,18 +168,35 @@ pub enum Task {
     Timer { command_id: str }
     Saga { step: str }
     Erased { name: str }
+    Feed { name: str, gen: u64, from: u64, to: u64 }
+    /// The views it has told, by number, have forgotten it.
+    Unfed { name: str, from: u64, to: u64 }
+    /// The correction with this number.
+    Fix { name: str, n: u64 }
+    Lock { tx: str }
+    Archive { to: u64 }
+    Hold { tx: str, n: u64 }
+    Tell { tx: str, stream: str }
     List
     Unlist
 }
 
+/// Something to ask of an instance.
+@derive(Eq, Show, std.Json)
+pub struct Question { pub stream: str, pub op: Op }
+
 @derive(Eq, Show, std.Json)
 pub enum Work {
+    /// Asks every one of them. `Answered` with the first answer if all said 200.
+    Ask { all: Vec<Question> }
     /// To another instance, as `Op.Send` with `final`.
     Send { stream: str, command_id: str, command: str, actor: str, root: str }
     /// In one transaction, and only if D1 has `from` for this stream. Then it has `to`.
     Sql { projection: str, from: u64, to: u64, statements: Vec<Stmt> }
     Queue { binding: str, messages: Vec<str> }
     Fetch { key: str, request: Request }
+    /// Puts an object into an R2 bucket.
+    Archive { binding: str, key: str, lines: Vec<str> }
     /// The statements, and forget how far the projection was.
     Erased { projection: str, statements: Vec<Stmt> }
     List
@@ -167,21 +234,31 @@ pub struct Reply {
 @derive(Eq, Show, std.Json)
 pub struct Problem {
     /// `bad_request`, `not_signed_in`, `not_allowed`, `not_found`, `rejected`, `not_yet`, `id_reused`,
-    /// `busy` (send it again, with the same id) or `failed`.
+    /// `busy` (send it again, with the same id), `locked` (the same, and the host does it), `old_code` or
+    /// `failed`.
     pub error: str
     pub detail: str = ""
     /// The domain's rejection, as JSON text.
     pub rejection: Option<str> = .None
 }
 
+/// Where a command was recorded.
 @derive(Eq, Show, std.Json)
-pub struct Sent { pub stream: str, pub version: u64 }
+pub struct Sent {
+    pub stream: str
+    pub version: u64
+    /// For a decision: all of them. `stream` is the first.
+    pub all: Vec<At> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct At { pub stream: str, pub version: u64 }
 
 pub fn Problem.reply(p: Problem, status: u16) -> Reply { Reply { status, body: std.json.encode<Problem>(p) } }
 
 pub fn problem(status: u16, error: str, detail: str = "") -> Reply { Problem { error: error.clone(), detail: detail.clone() }.reply(status) }
 
-priv struct Obj {
+pub struct Obj {
     stream: str
     now_ms: u64
     about: About
@@ -202,6 +279,7 @@ pub fn about_kind<M: Model>(m: M, kind: str) -> Option<About> {
 /// Does `op` for the instance `stream`. The host makes one transaction of it.
 pub fn run_object<M: Model>(m: M, stream: str, now_ms: u64, op: Op) -> Reply needs { Cell } {
     let about = about_kind(m, kind_of(stream)) ?? return problem(404, "not_found", "no such aggregate")
+    if about.sort == .Decision { return run_pact(m, about.kind, stream, now_ms, op) }
     let head = match Cell.get(stream, "head") {
         .Some(json) => std.json.decode<Head>(json) ?? return problem(500, "failed", "what is stored about $stream does not decode"),
         .None => {
@@ -212,22 +290,35 @@ pub fn run_object<M: Model>(m: M, stream: str, now_ms: u64, op: Op) -> Reply nee
             }
         }
     }
-    let known = head.version > 0 || head.receipts_to > 0 || head.armed > 0
+    let known = head.version > 0 || head.receipts_to > 0 || head.armed > 0 || head.lock is .Some(_)
+    let about_sort = about.sort
+    let view = about_sort == .View
     let o = Obj { stream: stream.clone(), now_ms, about: move about, head: move head, jobs: [], more: false, gone: false }
     match op {
-        .Events { after, limit } => return o.events(after, limit),
+        .Events { after, limit, who } => {
+            if who is .Some(w) && view { if o.refused(m, w) is .Some(no) { return no } }
+            return o.events(after, limit)
+        }
         .Seen { consumer, version } => {
             for c in o.head.cursors { if c.name == consumer { return Reply { status: 200, body: if c.seq >= version { "true" } else { "false" } } } }
             return Reply { status: 200, body: "false" }
         }
-        .State => {
+        .State { who } => {
+            if who is .Some(w) && view { if o.refused(m, w) is .Some(no) { return no } }
             if o.refresh(m) is .Some(why) { return problem(500, "failed", why) }
             return Reply { status: 200, body: "{\"version\":${o.head.version},\"state\":${o.head.state}}" }
         }
         .Status => return o.status(),
-        .Send { .. } | .Schedule { .. } => if o.head.erasing { return problem(503, "busy", "it is being erased") },
+        .Send { .. } | .Schedule { .. } if view => return problem(404, "not_found", "a view takes no commands"),
+        .Hold { .. } if about_sort != .Aggregate => return problem(500, "failed", "a decision can only be about aggregates, and $stream is none"),
+        .Send { .. } | .Schedule { .. } | .Hold { .. } | .Take { .. } | .Rewrite { .. } | .Fix { all: false, .. } => if o.head.erasing { return problem(503, "busy", "it is being erased") },
         // Nothing to do for one that never was.
         _ => if !known { return Reply { status: 200, body: "false" } },
+    }
+    // The one that sent it waits, and asks again.
+    if o.head.lock is .Some(l) {
+        let waits = match op { .Hold { tx, .. } => tx != l.tx, .Send { .. } | .Rewrite { .. } | .Erase => true, _ => false }
+        if waits { return problem(423, "locked") }
     }
     o.meet()
     let reply = Reply { status: 200, body: "true" }
@@ -237,6 +328,25 @@ pub fn run_object<M: Model>(m: M, stream: str, now_ms: u64, op: Op) -> Reply nee
             reply = v.reply(stream)
             if !(v is .Recorded(_)) && !known && o.head.receipts_to == 0 { return reply }
         }
+        .Take { source, gen, seq, items } => {
+            if !view { return problem(404, "not_found", "not a view") }
+            if o.take(m, source, gen, seq, items) is .Some(no) { return no }
+        }
+        .Fix { source, gen, seq, items, all } => if o.fix(m, source, gen, seq, items, all) is .Some(why) { return problem(500, "failed", why) },
+        .Rewrite { id, name, input } => { reply = o.rewrite(m, id, name, input); if reply.status != 200 { return reply } }
+        .Meet { expect } => {
+            let names: Vec<str> = []
+            for a in answer(m, .About).about { for c in a.consumers { names.push(c.name.clone()) } }
+            for x in expect { if !names.contains(x) { return problem(409, "old_code", x) } }
+        }
+        .Hold { tx, by } => {
+            if o.refresh(m) is .Some(why) { return problem(500, "failed", why) }
+            if o.head.lock is .None { o.head.lock = .Some(Lock { tx: tx.clone(), by: by.clone(), since_ms: now_ms }) }
+            reply.body = std.json.encode<Held>(Held { stream: stream.clone(), version: o.head.version, state_version: o.head.state_version, state: o.head.state.clone() })
+        }
+        .Commit { tx, events, command_id, actor, root } => if o.locked_by(tx) { if o.commit(m, events, command_id, actor, root) is .Some(why) { return problem(500, "failed", why) } },
+        .Release(tx) => if o.locked_by(tx) { o.unlock() },
+        .Holds { .. } => return problem(404, "not_found", "not a decision"),
         .Schedule { id, command, at_ms, actor } => match o.schedule(m, id, command, at_ms, actor) {
             .Ok(changed) => { reply.body = "$changed" }
             .Err(why) => return problem(400, "bad_request", why),
@@ -246,6 +356,7 @@ pub fn run_object<M: Model>(m: M, stream: str, now_ms: u64, op: Op) -> Reply nee
             o.head.erasing = true
             o.head.timers = []
             o.head.trouble = Try {}
+            for c in mut o.head.cursors { c.trouble = Try {} }
             reply.status = 202
         }
         .Poke => o.poke(),
@@ -264,33 +375,44 @@ pub fn run_object<M: Model>(m: M, stream: str, now_ms: u64, op: Op) -> Reply nee
 
 priv fn event_key(seq: u64) -> str { "e/$seq" }
 
-priv fn Obj.entry(o: Obj, seq: u64) -> Option<Entry> needs { Cell } {
+pub fn Obj.entry(o: Obj, seq: u64) -> Option<Entry> needs { Cell } {
     let json = Cell.get(o.stream, event_key(seq)) ?? return .None
     (try std.json.decode<Entry>(json)).ok()
 }
 
-/// The entries after `from`, up to `upto`, or `None` if one is missing.
-priv fn Obj.entries(o: Obj, from: u64, upto: u64) -> Option<Vec<Entry>> needs { Cell } {
+/// The entries after `from`, up to `upto`, without those that are gone. `None` if one does not decode.
+pub fn Obj.entries(o: Obj, from: u64, upto: u64) -> Option<Vec<Entry>> needs { Cell } {
     let out: Vec<Entry> = []
-    for seq in from + 1..=upto { out.push(o.entry(seq) ?? return .None) }
+    for seq in std.num.max<u64>(from, o.head.floor) + 1..=upto {
+        let x = o.entry(seq) ?? return .None
+        if x.event != "" { out.push(move x) }
+    }
+    .Some(move out)
+}
+
+/// The same for a consumer that has seen everything up to `from`: without what only repeats that.
+pub fn Obj.news(o: Obj, from: u64, upto: u64) -> Option<Vec<Entry>> needs { Cell } {
+    let out = o.entries(from, upto) ?? return .None
+    if from >= o.head.floor { out.retain { x => !x.roll_up } }
     .Some(move out)
 }
 
 /// An event as others get to see it, with the event as JSON inside JSON.
 priv fn shown(x: Entry) -> str { "{\"meta\":${std.json.encode<Meta>(x.meta)},\"event\":${x.event}}" }
 
-priv fn Obj.events(o: Obj, after: u64, limit: u64) -> Reply needs { Cell } {
+pub fn Obj.events(o: Obj, after: u64, limit: u64) -> Reply needs { Cell } {
     let out = "{\"version\":${o.head.version},\"items\":["
     let n: u64 = 0
-    let seq = after
+    let seq = std.num.max<u64>(after, o.head.floor)
     while seq < o.head.version && n < std.num.min<u64>(limit, 1000) && out.len() < 4_000_000 {
         seq += 1
         let x = o.entry(seq) ?? return problem(500, "failed", "event $seq of ${o.stream} does not decode")
+        if x.event == "" { continue }
         if n > 0 { out.push(",") }
         out.push(shown(x))
         n += 1
     }
-    out.push("]}")
+    out.push("],\"after\":${std.num.max<u64>(seq, after)}}")
     Reply { status: 200, body: move out }
 }
 
@@ -302,35 +424,37 @@ priv struct Status { version: u64, born_ms: u64, erasing: bool, consumers: Vec<P
 
 priv fn place(name: str, behind: u64, t: Try) -> Place { Place { name: name.clone(), behind, attempts: t.attempts, retry_ms: t.ready_ms, error: t.error.clone() } }
 
-priv fn Obj.status(o: Obj) -> Reply {
+pub fn Obj.status(o: Obj) -> Reply {
     let out = Status { version: o.head.version, born_ms: o.head.born_ms, erasing: o.head.erasing, consumers: [], timers: o.head.timers.len() }
     for c in o.head.cursors { out.consumers.push(place(c.name, o.head.version - c.seq, c.trouble)) }
     for t in o.head.timers { if t.trouble.attempts > 0 { out.consumers.push(place(t.id, 1, t.trouble)) } }
-    if o.about.saga { out.consumers.push(place("saga", if o.head.idle { 0 } else { 1 }, o.head.saga)) }
+    if o.about.sort == .Saga { out.consumers.push(place("saga", if o.head.idle { 0 } else { 1 }, o.head.saga)) }
     if !o.head.listed || o.head.erasing { out.consumers.push(place("directory", 1, o.head.trouble)) }
+    if o.head.rolling.attempts > 0 { out.consumers.push(place("roll_up", 1, o.head.rolling)) }
     Reply { status: 200, body: std.json.encode<Status>(out) }
 }
 
 /// Gives consumers this code added their place. Those it does not have keep theirs, as older and newer
 /// code can take turns during a deployment.
-priv fn Obj.meet(mut o: Obj) {
+pub fn Obj.meet(mut o: Obj) {
     for c in o.about.consumers {
         let has = false
         for x in o.head.cursors { if x.name == c.name { has = true } }
-        if !has { o.head.cursors.push(Cursor { name: c.name.clone(), seq: if c.role is .Projection(_) { 0 } else { o.head.version }, trouble: Try {} }) }
+        if !has { o.head.cursors.push(Cursor { name: c.name.clone(), seq: if c.role is .Projection(_) | .Feed(_) { 0 } else { o.head.version }, trouble: Try {} }) }
     }
 }
 
-priv fn Obj.poke(mut o: Obj) {
+pub fn Obj.poke(mut o: Obj) {
     for c in mut o.head.cursors { c.trouble = Try {}; c.check = true }
     for t in mut o.head.timers { t.trouble = Try {} }
     o.head.saga = Try {}
     o.head.idle = false
     o.head.trouble = Try {}
+    o.head.rolling = Try {}
     o.head.listed = false
 }
 
-priv enum Verdict {
+pub enum Verdict {
     /// The version after the command.
     Recorded(u64)
     Rejected(str)
@@ -350,26 +474,55 @@ priv fn Verdict.reply(v: Verdict, stream: str) -> Reply {
 }
 
 /// Folds the state again if other code saved it. Says what is wrong if it cannot.
-priv fn Obj.refresh<M: Model>(mut o: Obj, m: M) -> Option<str> needs { Cell } {
+pub fn Obj.refresh<M: Model>(mut o: Obj, m: M) -> Option<str> needs { Cell } {
     if o.head.state_version == o.about.state_version { return .None }
-    let state: Option<str> = .None
-    let at: u64 = 0
-    while true {
-        let upto = std.num.min<u64>(at + PAGE, o.head.version)
-        let entries = o.entries(at, upto) ?? return .Some("the history of ${o.stream} does not decode")
-        let a = answer(m, .Fold { kind: o.about.kind.clone(), state: move state, entries: move entries })
-        if a.fault is .Some(why) { return .Some(why.clone()) }
-        state = .Some(a.text.clone())
-        at = upto
-        if at == o.head.version { break }
-    }
-    o.head.state = move state ?? ""
+    let state = match o.folded(m, .None, 0, o.head.version) { .Ok(s) => s.clone(), .Err(why) => return .Some(why.clone()) }
+    o.head.state = move state
     o.head.state_version = o.about.state_version
+    for c in mut o.head.cursors { c.state = .None }
     .None
 }
 
+/// The state after event `upto`, from the one after `from`, or from the start.
+pub fn Obj.folded<M: Model>(o: Obj, m: M, move state: Option<str>, from: u64, upto: u64) -> Result<str, str> needs { Cell } {
+    let at = from
+    while true {
+        let next = std.num.min<u64>(std.num.max<u64>(at, o.head.floor) + PAGE, upto)
+        let entries = o.entries(at, next) ?? return .Err("the history of ${o.stream} does not decode")
+        let a = answer(m, .Fold { kind: o.about.kind.clone(), state: move state, entries: move entries })
+        if a.fault is .Some(why) { return .Err(why.clone()) }
+        state = .Some(a.text.clone())
+        at = next
+        if at >= upto { break }
+    }
+    .Ok(move state ?? "")
+}
+
+/// Why a view is not for `who`, if it is not.
+pub fn Obj.refused<M: Model>(mut o: Obj, m: M, who: Who) -> Option<Reply> needs { Cell } {
+    if o.refresh(m) is .Some(why) { return .Some(problem(500, "failed", why)) }
+    let a = answer(m, .MayRead { kind: o.about.kind.clone(), id: id_of(o.stream), state: o.head.state.clone(), who: who.clone() })
+    if a.fault is .Some(why) { return .Some(problem(500, "failed", why)) }
+    if a.allowed { .None } else if who.id == "" { .Some(problem(401, "not_signed_in")) } else { .Some(problem(403, "not_allowed")) }
+}
+
+/// Records events, once it is known what state they lead to.
+pub fn Obj.record(mut o: Obj, entries: Vec<Entry>, state: str) needs { Cell } {
+    if entries.len() == 0 { return }
+    for x in entries { Cell.put(o.stream, event_key(x.meta.seq), std.json.encode<Entry>(x)) }
+    let version = o.head.version
+    for f in o.about.consumers {
+        if !(f.role is .Feed(_)) || version == 0 { continue }
+        for i in 0..o.head.cursors.len() { if o.head.cursors[i].name == f.name && o.head.cursors[i].seq == version { o.head.cursors[i].state = .Some(o.head.state.clone()) } }
+    }
+    o.head.version += entries.len()
+    o.head.state = state.clone()
+    o.head.idle = false
+    o.head.saga = Try {}
+}
+
 /// Decides a command once per `command_id`.
-priv fn Obj.decide<M: Model>(mut o: Obj, m: M, command_id: str, command: str, actor: str, root: str, final: bool) -> Verdict needs { Cell } {
+pub fn Obj.decide<M: Model>(mut o: Obj, m: M, command_id: str, command: str, actor: str, root: str, final: bool) -> Verdict needs { Cell } {
     let digest = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(command)))
     if Cell.get(o.stream, "r/$command_id") is .Some(json) {
         let r = std.json.decode<Receipt>(json) ?? return .Broken("a receipt does not decode")
@@ -384,22 +537,15 @@ priv fn Obj.decide<M: Model>(mut o: Obj, m: M, command_id: str, command: str, ac
         if final { o.keep(command_id, Receipt { digest, version: 0, rejected: .Some(json.clone()) }) }
         return .Rejected(json.clone())
     }
-    for i in 0..a.events.len() {
-        let x = Entry { meta: meta_for(ctx, i, root), event: a.events[i].clone() }
-        Cell.put(o.stream, event_key(x.meta.seq), std.json.encode<Entry>(x))
-    }
-    if a.events.len() > 0 {
-        o.head.version += a.events.len()
-        o.head.state = a.text.clone()
-        o.head.idle = false
-        o.head.saga = Try {}
-    }
+    let entries: Vec<Entry> = []
+    for i in 0..a.events.len() { entries.push(Entry { meta: meta_for(ctx, i, root), event: a.events[i].clone() }) }
+    o.record(entries, a.text)
     o.keep(command_id, Receipt { digest, version: o.head.version, rejected: .None })
     .Recorded(o.head.version)
 }
 
 /// Keeps a receipt, and lets go of a few that are too old.
-priv fn Obj.keep(mut o: Obj, command_id: str, r: Receipt) needs { Cell } {
+pub fn Obj.keep(mut o: Obj, command_id: str, r: Receipt) needs { Cell } {
     Cell.put(o.stream, "r/$command_id", std.json.encode<Receipt>(r))
     Cell.put(o.stream, "q/${o.head.receipts_to}", std.json.encode<Kept>(Kept { command_id: command_id.clone(), at_ms: o.now_ms }))
     o.head.receipts_to += 1
@@ -416,23 +562,23 @@ priv fn Obj.keep(mut o: Obj, command_id: str, r: Receipt) needs { Cell } {
 }
 
 /// The name of this instance in the ids of what it sends.
-priv fn Obj.sender(o: Obj) -> str { "${o.stream}@${o.head.born_ms}" }
+pub fn Obj.sender(o: Obj) -> str { "${o.stream}@${o.head.born_ms}" }
 
-priv fn Obj.arm(mut o: Obj, move t: Timer) {
+pub fn Obj.arm(mut o: Obj, move t: Timer) {
     o.head.armed += 1
     o.head.timers.retain { x => x.id != t.id }
     o.head.timers.push(move t)
 }
 
-priv fn Obj.disarm(mut o: Obj, id: str) -> bool {
+pub fn Obj.disarm(mut o: Obj, id: str) -> bool {
     let before = o.head.timers.len()
     o.head.timers.retain { x => x.id != id }
     o.head.timers.len() < before
 }
 
 /// False if nothing changed, as when a call is repeated, also after the command was sent.
-priv fn Obj.schedule<M: Model>(mut o: Obj, m: M, id: str, command: str, at_ms: u64, actor: str) -> Result<bool, str> needs { Cell } {
-    if stream_for(m, o.about.kind, command)? != o.stream { return .Err("the command is for another instance") }
+pub fn Obj.schedule<M: Model>(mut o: Obj, m: M, id: str, command: str, at_ms: u64, actor: str) -> Result<bool, str> needs { Cell } {
+    if stream_for(m, o.about.kind, command, "")? != o.stream { return .Err("the command is for another instance") }
     let name = "schedule:$id"
     let command_id = "$name@$at_ms"
     if Cell.get(o.stream, "r/$command_id") is .Some(_) { return .Ok(false) }
@@ -441,16 +587,17 @@ priv fn Obj.schedule<M: Model>(mut o: Obj, m: M, id: str, command: str, at_ms: u
     .Ok(true)
 }
 
-/// The instance a command is for.
-pub fn stream_for<M: Model>(m: M, kind: str, command: str) -> Result<str, str> {
+/// The instance a command is for. For a decision that is one of its own.
+pub fn stream_for<M: Model>(m: M, kind: str, command: str, command_id: str) -> Result<str, str> {
     let key = answer(m, .Key { kind: kind.clone(), command: command.clone() })
     if !key.known { return .Err("the model has no aggregate $kind") }
     if key.fault is .Some(why) { return .Err(why.clone()) }
+    if key.streams.len() > 0 { return .Ok("$kind/$command_id") }
     if key.text == "" { return .Err("the command does not say which $kind") }
     .Ok("$kind/${key.text}")
 }
 
-priv fn Try.fail(mut t: Try, now_ms: u64, why: str) {
+pub fn Try.fail(mut t: Try, now_ms: u64, why: str) {
     let delay = FIRST_RETRY_MS
     for _ in 0..t.attempts { if delay < LAST_RETRY_MS { delay = delay * 2 } }
     t.attempts += 1
@@ -459,7 +606,7 @@ priv fn Try.fail(mut t: Try, now_ms: u64, why: str) {
 }
 
 /// Everything that can be done here is done, and the rest becomes jobs.
-priv fn Obj.work<M: Model>(mut o: Obj, m: M) needs { Cell } {
+pub fn Obj.work<M: Model>(mut o: Obj, m: M) needs { Cell } {
     for _ in 0..PAGE {
         let version = o.head.version
         o.jobs = []
@@ -470,11 +617,16 @@ priv fn Obj.work<M: Model>(mut o: Obj, m: M) needs { Cell } {
     o.more = true
 }
 
-priv fn Obj.pass<M: Model>(mut o: Obj, m: M) needs { Cell } {
+pub fn Obj.pass<M: Model>(mut o: Obj, m: M) needs { Cell } {
+    if o.head.lock is .Some(l) {
+        // It takes only a moment, so everyone waits.
+        if l.since_ms + HOLD_MS <= o.now_ms { o.jobs.push(Job { lane: "lock", task: .Lock(l.tx.clone()), work: .Ask([Question { stream: l.by.clone(), op: .Holds { tx: l.tx.clone(), stream: o.stream.clone() } }]) }) }
+        return
+    }
     for t in o.head.timers.clone() {
         if t.due_ms <= o.now_ms && t.trouble.ready_ms <= o.now_ms { o.ring(m, t) }
     }
-    if o.about.saga && !o.head.erasing { o.advance(m) }
+    if o.about.sort == .Saga && !o.head.erasing { o.advance(m) }
     for c in o.about.consumers.clone() {
         for i in 0..o.head.cursors.len() {
             if o.head.cursors[i].name != c.name || o.head.cursors[i].trouble.ready_ms > o.now_ms { continue }
@@ -482,9 +634,11 @@ priv fn Obj.pass<M: Model>(mut o: Obj, m: M) needs { Cell } {
                 .Policy(_) => o.policy(m, i),
                 .Projection(_) => if o.head.erasing { o.unproject(m, i) } else { o.project(m, i) },
                 .Queue(binding) => o.enqueue(i, binding),
+                .Feed(target) => if o.head.erasing && o.head.cursors[i].seq == o.head.version { o.unfeed(i, target) } else { o.feed(m, i, target) },
             }
         }
     }
+    if !o.head.erasing && o.about.roll_up_after > 0 && o.head.rolling.ready_ms <= o.now_ms { o.roll(m) }
     if o.head.trouble.ready_ms > o.now_ms { return }
     if o.head.erasing {
         if !o.busy() && !o.more { o.jobs.push(Job { lane: "directory", task: .Unlist, work: .Unlist }) }
@@ -494,24 +648,26 @@ priv fn Obj.pass<M: Model>(mut o: Obj, m: M) needs { Cell } {
 }
 
 /// Whether a consumer still needs what is stored here.
-priv fn Obj.busy(o: Obj) -> bool {
+pub fn Obj.busy(o: Obj) -> bool {
     for c in o.about.consumers {
         for x in o.head.cursors {
-            if x.name == c.name && (if c.role is .Projection(_) { !x.erased } else { x.seq < o.head.version }) { return true }
+            if x.name == c.name && (if c.role is .Projection(_) | .Feed(_) { !x.erased } else { x.seq < o.head.version }) { return true }
         }
     }
     false
 }
 
 /// When there is something to do again.
-priv fn Obj.wake(o: Obj) -> Option<u64> {
+pub fn Obj.wake(o: Obj) -> Option<u64> {
     if o.more { return .Some(o.now_ms) }
     let at = std.i64.MAX.to_u64()
     if o.jobs.len() > 0 { at = o.now_ms + LOST_MS }
     for t in o.head.timers { at = std.num.min<u64>(at, later(o, std.num.max<u64>(t.due_ms, t.trouble.ready_ms))) }
     for c in o.head.cursors { at = std.num.min<u64>(at, later(o, c.trouble.ready_ms)) }
     at = std.num.min<u64>(at, later(o, o.head.trouble.ready_ms))
-    if o.about.saga { at = std.num.min<u64>(at, later(o, o.head.saga.ready_ms)) }
+    at = std.num.min<u64>(at, later(o, o.head.rolling.ready_ms))
+    if o.head.lock is .Some(l) { at = std.num.min<u64>(at, later(o, l.since_ms + HOLD_MS)) }
+    if o.about.sort == .Saga { at = std.num.min<u64>(at, later(o, o.head.saga.ready_ms)) }
     if at == std.i64.MAX.to_u64() { .None } else { .Some(at) }
 }
 
@@ -519,7 +675,7 @@ priv fn Obj.wake(o: Obj) -> Option<u64> {
 priv fn later(o: Obj, at_ms: u64) -> u64 { if at_ms > o.now_ms { at_ms } else { std.i64.MAX.to_u64() } }
 
 /// Sends a command that is due.
-priv fn Obj.ring<M: Model>(mut o: Obj, m: M, t: Timer) needs { Cell } {
+pub fn Obj.ring<M: Model>(mut o: Obj, m: M, t: Timer) needs { Cell } {
     if t.stream != o.stream {
         o.jobs.push(Job {
             lane: "timer:${t.command_id}", task: .Timer { command_id: t.command_id.clone() },
@@ -534,7 +690,7 @@ priv fn Obj.ring<M: Model>(mut o: Obj, m: M, t: Timer) needs { Cell } {
 }
 
 /// A rejection is final.
-priv fn Obj.rang(mut o: Obj, command_id: str, outcome: Outcome) {
+pub fn Obj.rang(mut o: Obj, command_id: str, outcome: Outcome) {
     let now = o.now_ms
     if outcome is .Failed(why) {
         for t in mut o.head.timers { if t.command_id == command_id { t.trouble.fail(now, why) } }
@@ -544,25 +700,32 @@ priv fn Obj.rang(mut o: Obj, command_id: str, outcome: Outcome) {
 }
 
 /// Runs a policy up to a command for another instance.
-priv fn Obj.policy<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
+pub fn Obj.policy<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
     for _ in 0..PAGE {
         let c = o.head.cursors[i].clone()
         if c.seq >= o.head.version || c.trouble.ready_ms > o.now_ms { return }
+        if c.seq < o.head.floor { o.head.cursors[i].seq = o.head.floor; continue }
         let x = o.entry(c.seq + 1) ?? { o.trouble(i, "event ${c.seq + 1} does not decode"); return }
+        if x.event == "" || x.roll_up { o.head.cursors[i] = Cursor { seq: c.seq + 1, step: 0, trouble: Try {}, ..c }; continue }
         let a = answer(m, .React { kind: o.about.kind.clone(), consumer: c.name.clone(), entry: x.clone() })
         if a.fault is .Some(why) { o.trouble(i, why); return }
         for n in c.step..a.acts.len() {
             let id = "${c.name}:${o.sender()}:${x.meta.seq}:$n"
             match a.acts[n] {
                 .Schedule { id: timer, delay_ms, kind, command } => {
-                    let to = match stream_for(m, kind, command) { .Ok(s) => s.clone(), .Err(why) => { o.trouble(i, why); return } }
+                    let to = match stream_for(m, kind, command, id) { .Ok(s) => s.clone(), .Err(why) => { o.trouble(i, why); return } }
                     o.arm(Timer { id: timer.clone(), stream: move to, command_id: move id, command: command.clone(), actor: "policy:${c.name}", root: x.meta.root.clone(), due_ms: x.meta.at_ms + delay_ms, trouble: Try {} })
                     // One that is due already, as after an outage, need not wait for the next call.
                     if x.meta.at_ms + delay_ms <= o.now_ms { o.more = true }
                 }
+                .Fetch(request) => {
+                    o.head.cursors[i].step = n
+                    o.jobs.push(Job { lane: "consumer:${c.name}", task: .Policy { name: c.name.clone(), seq: x.meta.seq, step: n }, work: .Fetch { key: move id, request: request.clone() } })
+                    return
+                }
                 .Unschedule(timer) => { let _ = o.disarm(timer) }
                 .Send { kind, command } => {
-                    let to = match stream_for(m, kind, command) { .Ok(s) => s.clone(), .Err(why) => { o.trouble(i, why); return } }
+                    let to = match stream_for(m, kind, command, id) { .Ok(s) => s.clone(), .Err(why) => { o.trouble(i, why); return } }
                     if to != o.stream {
                         o.head.cursors[i].step = n
                         o.jobs.push(Job {
@@ -571,13 +734,13 @@ priv fn Obj.policy<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
                         })
                         return
                     }
-                    let why: Option<str> = match o.decide(m, id, command, "policy:${c.name}", x.meta.root, true) {
-                        .Recorded(_) => .None,
-                        .Rejected(json) => .Some(json.clone()),
+                    let went: Outcome = match o.decide(m, id, command, "policy:${c.name}", x.meta.root, true) {
+                        .Recorded(_) => .Ok,
+                        .Rejected(json) => .Rejected(json.clone()),
                         .Reused => { o.head.cursors[i].step = n; o.trouble(i, "command id reused"); return }
                         .Broken(why) => { o.head.cursors[i].step = n; o.trouble(i, why); return }
                     }
-                    if !o.report(m, i, x, n, why) { return }
+                    if !o.report(m, i, x, n, went) { return }
                 }
             }
         }
@@ -587,9 +750,9 @@ priv fn Obj.policy<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
 }
 
 /// Tells the source what came of a step, and goes on to the next. False if it would not listen.
-priv fn Obj.report<M: Model>(mut o: Obj, m: M, i: u64, x: Entry, n: u64, why: Option<str>) -> bool needs { Cell } {
+pub fn Obj.report<M: Model>(mut o: Obj, m: M, i: u64, x: Entry, n: u64, outcome: Outcome) -> bool needs { Cell } {
     let name = o.head.cursors[i].name.clone()
-    let back = answer(m, .Report { kind: o.about.kind.clone(), consumer: name.clone(), entry: x.clone(), index: n, why: why.clone() })
+    let back = answer(m, .Report { kind: o.about.kind.clone(), consumer: name.clone(), entry: x.clone(), index: n, outcome: outcome.clone() })
     o.head.cursors[i].step = n
     if back.fault is .Some(f) { o.trouble(i, f); return false }
     for j in 0..back.commands.len() {
@@ -604,19 +767,21 @@ priv fn Obj.report<M: Model>(mut o: Obj, m: M, i: u64, x: Entry, n: u64, why: Op
     true
 }
 
-priv fn Obj.trouble(mut o: Obj, i: u64, why: str) {
+pub fn Obj.trouble(mut o: Obj, i: u64, why: str) {
     let now = o.now_ms
     o.head.cursors[i].trouble.fail(now, why)
 }
 
-priv fn Obj.project<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
+pub fn Obj.project<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
     let c = o.head.cursors[i].clone()
+    if c.redo { o.unproject(m, i); return }
     if c.check { o.sql(c, c.mark, []); return }
     let at = c.seq
     for _ in 0..PAGE / BATCH {
         if at >= o.head.version { return }
         let to = std.num.min<u64>(at + BATCH, o.head.version)
-        let entries = o.entries(at, to) ?? { o.trouble(i, "an event after $at does not decode"); return }
+        if to <= o.head.floor { to = std.num.min<u64>(o.head.floor + 1, o.head.version) }
+        let entries = o.news(at, to) ?? { o.trouble(i, "an event after $at does not decode"); return }
         let a = answer(m, .Project { kind: o.about.kind.clone(), consumer: c.name.clone(), entries: move entries })
         if a.fault is .Some(why) { o.trouble(i, why); return }
         if a.statements.len() > 0 { o.sql(c, to, a.statements); return }
@@ -626,18 +791,18 @@ priv fn Obj.project<M: Model>(mut o: Obj, m: M, i: u64) needs { Cell } {
     if at < o.head.version { o.more = true }
 }
 
-priv fn Obj.sql(mut o: Obj, c: Cursor, to: u64, statements: Vec<Stmt>) {
+pub fn Obj.sql(mut o: Obj, c: Cursor, to: u64, statements: Vec<Stmt>) {
     o.jobs.push(Job { lane: "consumer:${c.name}", task: .Projection { name: c.name.clone(), from: c.mark, to }, work: .Sql { projection: c.name.clone(), from: c.mark, to, statements: statements.clone() } })
 }
 
-priv fn Obj.unproject<M: Model>(mut o: Obj, m: M, i: u64) {
+pub fn Obj.unproject<M: Model>(mut o: Obj, m: M, i: u64) {
     let c = o.head.cursors[i].clone()
     if c.erased { return }
     let a = answer(m, .Erased { kind: o.about.kind.clone(), consumer: c.name.clone(), id: id_of(o.stream) })
     o.jobs.push(Job { lane: "consumer:${c.name}", task: .Erased { name: c.name.clone() }, work: .Erased { projection: c.name.clone(), statements: a.statements.clone() } })
 }
 
-priv fn Obj.enqueue(mut o: Obj, i: u64, binding: str) needs { Cell } {
+pub fn Obj.enqueue(mut o: Obj, i: u64, binding: str) needs { Cell } {
     let c = o.head.cursors[i].clone()
     if c.seq >= o.head.version { return }
     let messages: Vec<str> = []
@@ -645,16 +810,19 @@ priv fn Obj.enqueue(mut o: Obj, i: u64, binding: str) needs { Cell } {
     let to = c.seq
     // A batch may have 256 KB, and a message half of that.
     while to < o.head.version && messages.len() < BATCH && size < 100_000 {
+        if to < o.head.floor { to = o.head.floor; continue }
         let x = o.entry(to + 1) ?? { o.trouble(i, "event ${to + 1} does not decode"); return }
+        if x.event == "" || x.roll_up { to += 1; continue }
         let one = shown(x)
         size += one.len()
         messages.push(move one)
         to += 1
     }
+    if messages.len() == 0 { o.head.cursors[i].seq = to; return }
     o.jobs.push(Job { lane: "consumer:${c.name}", task: .Queue { name: c.name.clone(), from: c.seq, to }, work: .Queue { binding: binding.clone(), messages: move messages } })
 }
 
-priv fn Obj.log<M: Model>(mut o: Obj, m: M, c: SagaCommand, root: str) -> bool needs { Cell } {
+pub fn Obj.log<M: Model>(mut o: Obj, m: M, c: SagaCommand, root: str) -> bool needs { Cell } {
     let id = "saga:${o.sender()}:${o.head.version}"
     match o.decide(m, id, std.json.encode<SagaCommand>(c), "saga:${o.stream}", root, false) {
         .Recorded(_) => true,
@@ -664,7 +832,7 @@ priv fn Obj.log<M: Model>(mut o: Obj, m: M, c: SagaCommand, root: str) -> bool n
 }
 
 /// Runs a saga's function until it waits.
-priv fn Obj.advance<M: Model>(mut o: Obj, m: M) needs { Cell } {
+pub fn Obj.advance<M: Model>(mut o: Obj, m: M) needs { Cell } {
     let id = id_of(o.stream)
     for _ in 0..PAGE {
         if o.head.idle || o.head.saga.ready_ms > o.now_ms { return }
@@ -688,7 +856,7 @@ priv fn Obj.advance<M: Model>(mut o: Obj, m: M) needs { Cell } {
                 let work: Work = match effect {
                     .Fetch(r) => .Fetch { key: move key, request: r.clone() },
                     .Send { kind, command } => {
-                        let to = match stream_for(m, kind, command) { .Ok(x) => x.clone(), .Err(why) => { o.head.saga.fail(now, why); return } }
+                        let to = match stream_for(m, kind, command, key) { .Ok(x) => x.clone(), .Err(why) => { o.head.saga.fail(now, why); return } }
                         if to == o.stream { o.head.saga.fail(now, "a saga cannot send to itself"); return }
                         .Send { stream: move to, command_id: move key, command: command.clone(), actor: "saga:${o.stream}", root: s.root.clone() }
                     }
@@ -702,33 +870,43 @@ priv fn Obj.advance<M: Model>(mut o: Obj, m: M) needs { Cell } {
 }
 
 /// Takes in how a job went. One that is not wanted any more is ignored.
-priv fn Obj.done<M: Model>(mut o: Obj, m: M, task: Task, outcome: Outcome) needs { Cell } {
+pub fn Obj.done<M: Model>(mut o: Obj, m: M, task: Task, outcome: Outcome) needs { Cell } {
     let now = o.now_ms
+    // What records something is not taken in now, and is asked for again.
+    if o.head.lock is .Some(_) && (task is .Policy { .. } | .Saga(_)) { return }
     match task {
+        .Lock(tx) => if o.locked_by(tx) {
+            if outcome is .Answered(r) && r.body == "false" { o.unlock() } else if o.head.lock is .Some(l) { o.head.lock = .Some(Lock { since_ms: now, ..l.clone() }) }
+        },
+        .Archive(to) => if outcome is .Failed(why) { o.head.rolling.fail(now, why) } else if to > o.head.archived { o.head.archived = to; o.head.rolling = Try {} },
+        .Hold { .. } | .Tell { .. } => (),
         .Timer(command_id) => o.rang(command_id, outcome),
         .Saga(step) => o.stepped(m, step, outcome),
         .List => if outcome is .Failed(why) { o.head.trouble.fail(now, why) } else { o.head.listed = true; o.head.trouble = Try {} },
         .Unlist => if outcome is .Failed(why) { o.head.trouble.fail(now, why) } else if o.head.erasing { o.gone = true },
-        .Policy { name, .. } | .Projection { name, .. } | .Queue { name, .. } | .Erased(name) => {
+        .Policy { name, .. } | .Projection { name, .. } | .Queue { name, .. } | .Erased(name) | .Feed { name, .. } | .Fix { name, .. } | .Unfed { name, .. } => {
             for i in 0..o.head.cursors.len() { if o.head.cursors[i].name == name { o.moved(m, i, task, outcome) } }
         }
     }
 }
 
-priv fn Obj.moved<M: Model>(mut o: Obj, m: M, i: u64, task: Task, outcome: Outcome) needs { Cell } {
+pub fn Obj.moved<M: Model>(mut o: Obj, m: M, i: u64, task: Task, outcome: Outcome) needs { Cell } {
     let c = o.head.cursors[i].clone()
     let wanted = match task {
         .Policy { seq, step, .. } => seq == c.seq + 1 && step == c.step,
-        .Projection { from, .. } => from == c.mark && !o.head.erasing,
+        .Projection { from, .. } => from == c.mark && !o.head.erasing && !c.redo,
         .Queue { from, .. } => from == c.seq,
-        _ => o.head.erasing,
+        .Feed { gen, from, .. } => from == c.seq && gen == o.head.gen && c.fix_from == c.fix_to,
+        .Fix { n, .. } => n == c.fix_from,
+        .Unfed { from, .. } => o.head.erasing && from == c.step,
+        _ => o.head.erasing || c.redo,
     }
     if !wanted { return }
     if outcome is .Failed(why) { o.trouble(i, why); return }
     match task {
         .Policy { seq, step, .. } => {
             let x = o.entry(seq) ?? { o.trouble(i, "event $seq does not decode"); return }
-            let _ = o.report(m, i, x, step, if outcome is .Rejected(why) { .Some(why.clone()) } else { .None })
+            let _ = o.report(m, i, x, step, outcome)
         }
         .Projection { to, .. } => {
             if outcome is .Behind(has) {
@@ -740,11 +918,23 @@ priv fn Obj.moved<M: Model>(mut o: Obj, m: M, i: u64, task: Task, outcome: Outco
             }
         }
         .Queue { to, .. } => { o.head.cursors[i] = Cursor { seq: to, trouble: Try {}, ..c } }
-        _ => { o.head.cursors[i] = Cursor { erased: true, trouble: Try {}, ..c } }
+        .Feed { to, .. } => {
+            let state: Option<str> = .None
+            if to < o.head.version {
+                match o.folded(m, c.state.clone(), if c.state is .Some(_) { c.seq } else { 0 }, to) { .Ok(s) => { state = .Some(s.clone()) }, .Err(why) => { o.trouble(i, why); return } }
+            }
+            o.head.cursors[i] = Cursor { seq: to, state: move state, based: if c.seq < o.head.floor { o.head.floor + 1 } else { c.based }, trouble: Try {}, ..c }
+        }
+        .Unfed { to, .. } => { o.head.cursors[i] = Cursor { step: to, trouble: Try {}, ..c } }
+        .Fix { n, .. } => {
+            Cell.drop(o.stream, "x/${c.name}/$n")
+            o.head.cursors[i] = Cursor { fix_from: n + 1, trouble: Try {}, ..c }
+        }
+        _ => { o.head.cursors[i] = if o.head.erasing { Cursor { erased: true, trouble: Try {}, ..c } } else { Cursor { seq: 0, mark: 0, redo: false, trouble: Try {}, ..c } } }
     }
 }
 
-priv fn Obj.stepped<M: Model>(mut o: Obj, m: M, step: str, outcome: Outcome) needs { Cell } {
+pub fn Obj.stepped<M: Model>(mut o: Obj, m: M, step: str, outcome: Outcome) needs { Cell } {
     let now = o.now_ms
     let s = std.json.decode<SagaState>(o.head.state) ?? return
     let id = id_of(o.stream)

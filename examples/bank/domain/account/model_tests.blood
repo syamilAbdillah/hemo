@@ -20,15 +20,15 @@ impl hemo.Aggregate<State, Command, Event, Rejection> for Leaky {
     fn invariant(_a: Self, s: State) -> Option<str> { hemo.Aggregate.invariant(Account {}, s) }
 }
 
-impl hemo.Subscribers<Command, Event> for Leaky { fn wire(_a: Self, mut _w: hemo.Wire<Command, Event>) {} }
+impl hemo.Subscribers<State, Command, Event> for Leaky { fn wire(_a: Self, mut _w: hemo.Wire<State, Command, Event>) {} }
 
 priv fn commands() -> Vec<Command> {
-    let out: Vec<Command> = [Command.Open { id: "a" }, Command.CloseUnfunded { id: "a" }]
+    let out: Vec<Command> = [Command.Open { id: "a", owner: "ann" }, Command.CloseUnfunded { id: "a" }]
     for n in 0..=CAP + 1 {
         out.push(dep(n))
         out.push(wd(n))
-        out.push(Command.Transfer { id: "a", to: "b", amount: n })
-        out.push(Command.Receive { id: "a", from: "b", amount: n })
+        out.push(Command.Send { id: "a", to: "b", amount: n, memo: "" })
+        out.push(Command.Receive { id: "a", from: "b", amount: n, memo: "" })
     }
     out
 }
@@ -41,7 +41,7 @@ test "no command sequence leaves a funded account closed" {
     assert bad.broken is .Some(_) && bad.path.len() == 3
 }
 
-/// Money only moves: what the accounts hold is what came in from outside, once transfers have arrived.
+/// Money only moves: what the accounts hold is what came in from outside, and what people see is what is there.
 @derive(Copy)
 priv struct NothingLost { deposited: u64 }
 
@@ -49,49 +49,41 @@ impl hemo.Relation for NothingLost {
     fn broken(r: Self, w: hemo.World) -> Option<str> {
         let sum: u64 = 0
         for x in w.all(ACCOUNT) { sum += x.1.balance }
-        if sum > r.deposited || (w.settled && sum != r.deposited) { .Some("accounts hold $sum, ${r.deposited} came in") } else { .None }
+        if w.settled && sum != r.deposited { return .Some("accounts hold $sum, ${r.deposited} came in") }
+        let seen: u64 = 0
+        for x in w.all(hemo.view(Statement {})) { seen += x.1.balance }
+        let owned: u64 = 0
+        for x in w.all(hemo.view(Wealth {})) { owned += x.1.sum }
+        if w.settled && (seen != sum || owned != sum) { .Some("accounts hold $sum, statements $seen, people $owned") } else { .None }
     }
 }
 
 @derive(Copy)
 priv struct Accounts {}
 
-impl hemo.Model for Accounts { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(ACCOUNT) } }
+impl hemo.Model for Accounts { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(ACCOUNT); p.view(Statement {}); p.view(Wealth {}); p.decision(Transfers {}) } }
 
-/// The same, with a policy that forgets to bring refused money back.
+/// A transfer that forgets the other side.
 @derive(Copy)
 priv struct Careless {}
 
-impl hemo.Policy<Event, Command, Rejection, Command> for Careless {
-    fn name(_p: Self) -> str { "transfers" }
-    fn react(_p: Self, e: Event, m: hemo.Meta) -> Vec<hemo.Step<Command>> { hemo.Policy.react(Transfers {}, e, m) }
+impl hemo.Decision<Transfer, Rejection> for Careless {
+    fn kind(_d: Self) -> str { "transfer" }
+    fn reads(_d: Self, c: Transfer, mut r: hemo.Reads) { hemo.Decision.reads(Transfers {}, c, mut r) }
+    fn decide(_d: Self, mut t: hemo.Together, c: Transfer, _ctx: hemo.Ctx) -> Result<(), Rejection> {
+        t.send(ACCOUNT, Command.Send { id: c.from.clone(), to: c.to.clone(), amount: c.amount, memo: "" })
+    }
 }
-
-@derive(Copy)
-priv struct CarelessAccount {}
-
-const CARELESS: hemo.Of<CarelessAccount, State, Command, Event, Rejection> = hemo.Of<CarelessAccount, State, Command, Event, Rejection> { it: CarelessAccount {} }
-
-impl hemo.Aggregate<State, Command, Event, Rejection> for CarelessAccount {
-    fn kind(_a: Self) -> str { "account" }
-    fn initial(_a: Self) -> State { hemo.Aggregate.initial(Account {}) }
-    fn decide(_a: Self, s: State, c: Command, ctx: hemo.Ctx) -> Result<Vec<Event>, Rejection> { hemo.Aggregate.decide(Account {}, s, c, ctx) }
-    fn evolve(_a: Self, s: State, e: Event, m: hemo.Meta) -> State { hemo.Aggregate.evolve(Account {}, s, e, m) }
-}
-
-impl hemo.Subscribers<Command, Event> for CarelessAccount { fn wire(_a: Self, mut w: hemo.Wire<Command, Event>) { w.policy(Careless {}, CARELESS) } }
 
 @derive(Copy)
 priv struct CarelessModel {}
 
-impl hemo.Model for CarelessModel { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(CARELESS) } }
+impl hemo.Model for CarelessModel { fn parts(_m: Self, mut p: hemo.Parts) { p.aggregate(ACCOUNT); p.view(Statement {}); p.view(Wealth {}); p.decision(Careless {}) } }
 
 test "transfers lose nothing while objects die" {
     let all: Vec<(str, str)> = []
-    for c in [
-        Command.Open { id: "a" }, Command.Deposit { id: "a", amount: 10 }, Command.Open { id: "b" },
-        Command.Transfer { id: "a", to: "b", amount: 3 }, Command.Transfer { id: "a", to: "nobody", amount: 4 }, Command.Transfer { id: "b", to: "a", amount: 1 },
-    ] { all.push(("account", std.json.encode<Command>(c))) }
+    for c in [Command.Open { id: "a", owner: "ann" }, Command.Deposit { id: "a", amount: 10 }, Command.Open { id: "b", owner: "bob" }] { all.push(("account", std.json.encode<Command>(c))) }
+    for t in [Transfer { from: "a", to: "b", amount: 3 }, Transfer { from: "a", to: "nobody", amount: 4 }, Transfer { from: "b", to: "a", amount: 1 }] { all.push(("transfer", std.json.encode<Transfer>(t))) }
     let caught: u64 = 0
     for seed in 0..60 {
         provide { hemo.Cell.Memory } { assert hemo.simulate(Accounts {}, IfFunded { deposited: 10 }, all, seed) == .None }

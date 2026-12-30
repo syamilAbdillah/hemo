@@ -11,7 +11,8 @@ impl hemo.Projection<Event> for Summaries {
     }
     fn project(_p: Self, e: Event, m: hemo.Meta) -> Vec<hemo.Stmt> {
         match e {
-            .Opened(_) | .ClosedUnfunded => [],
+            .Opened(_) | .Moved(_) | .ClosedUnfunded => [],
+            .BroughtForward(s) => [movement(m, s.balance, 0)],
             .Deposited(n) | .Refunded(n) => [movement(m, n, 0)],
             .Received { amount, .. } => [movement(m, amount, 0)],
             .Withdrew(n) => [movement(m, 0, n)],

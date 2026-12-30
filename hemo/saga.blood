@@ -27,13 +27,13 @@ pub trait Saga<I, O> {
 }
 
 /// One thing that happened to a saga, in order. `name` says which step, signal or timer.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Logged { pub name: str, pub value: str }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub enum SagaPhase { None, Running, Undoing, Done, Failed }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct SagaState {
     pub phase: SagaPhase
     pub input: str
@@ -47,7 +47,7 @@ pub struct SagaState {
 }
 
 /// `Start` it, and `Log` a signal: see `starting` and `signalling`. The rest is the platform's.
-@derive(Eq, Show, std.Json, Keyed)
+@derive(Eq, Show, std.Json, Keyed, std.JsonSchema)
 pub enum SagaCommand {
     Start { id: str, input: str }
     /// A step's answer, a signal or a timer. The first one under a name counts.
@@ -58,7 +58,7 @@ pub enum SagaCommand {
     Undone { id: str, left: u64 }
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub enum SagaEvent {
     Started { input: str }
     Logged { entry: Logged }
@@ -67,7 +67,7 @@ pub enum SagaEvent {
     Undone { left: u64 }
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub enum SagaRejection {
     /// Already started with another input.
     InUse
@@ -122,7 +122,7 @@ impl Aggregate<SagaState, SagaCommand, SagaEvent, SagaRejection> for Progress {
     }
 }
 
-impl Subscribers<SagaCommand, SagaEvent> for Progress { fn wire(_a: Self, mut _w: Wire<SagaCommand, SagaEvent>) {} }
+impl Subscribers<SagaState, SagaCommand, SagaEvent> for Progress { fn wire(_a: Self, mut _w: Wire<SagaState, SagaCommand, SagaEvent>) {} }
 
 priv fn find_logged(log: Vec<Logged>, name: str) -> Option<u64> {
     for i in 0..log.len() { if log[i].name == name { return .Some(i) } }
@@ -203,7 +203,7 @@ priv fn recall<T: std.Json>(step: str, json: str) -> Result<T, Halt> {
 }
 
 /// Sends a command, exactly once. The inner result is the domain's answer, which is final.
-pub fn Flow.send<A: Aggregate<S, C, E, R>, S, C: std.Json + Keyed, E, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<Result<(), R>, Halt> {
+pub fn Flow.send<A: Aggregate<S, C, E, R>, S, C: std.Json, E, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<Result<(), R>, Halt> {
     match f.enter(step)? {
         .None => .Err(.Do { step: step.clone(), effect: sending(h, c) }),
         .Some(json) => if json == "null" { .Ok(.Ok(())) } else { .Ok(.Err(recall<R>(step, json)?)) },
@@ -223,7 +223,7 @@ pub fn Flow.fetch(mut f: Flow, step: str, r: Request) -> Result<Response, Halt> 
 
 /// Registers a command to send if the saga gives up later. Undos run in reverse order. Register it
 /// after the step it undoes. If the command is rejected, the saga tries it until it is accepted.
-pub fn Flow.undo<A: Aggregate<S, C, E, R>, S, C: std.Json + Keyed, E, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<(), Halt> { f.undo_with(step, sending(h, c)) }
+pub fn Flow.undo<A: Aggregate<S, C, E, R>, S, C: std.Json, E, R: std.Json>(mut f: Flow, step: str, h: Of<A, S, C, E, R>, c: C) -> Result<(), Halt> { f.undo_with(step, sending(h, c)) }
 
 /// Like `undo`, for another system.
 pub fn Flow.undo_fetch(mut f: Flow, step: str, r: Request) -> Result<(), Halt> { f.undo_with(step, .Fetch(r.clone())) }
@@ -268,9 +268,7 @@ pub fn Parts.saga<G: Saga<I, O>, I: std.Json, O: std.Json>(mut p: Parts, g: G) {
         match move run_saga<G, I, O>(g, id, state) { .Ok(n) => { p.answer.next = move n }, .Err(why) => { p.answer.fault = .Some(move why) } }
         return
     }
-    let asked_about = p.ask is .About
-    p.aggregate(saga(name))
-    if asked_about { let last = p.answer.about.len() - 1; p.answer.about[last].saga = true }
+    p.list(saga(name), .Saga)
 }
 
 priv fn run_saga<G: Saga<I, O>, I: std.Json, O: std.Json>(g: G, id: str, state: str) -> Result<Next, str> {

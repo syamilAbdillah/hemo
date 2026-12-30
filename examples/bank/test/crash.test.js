@@ -32,12 +32,12 @@ test("no money is lost or made while the runtime dies", { timeout: 90_000 }, asy
   const send = (kind, key, body) => ask("POST", `/commands/${kind}`, key, body)
   const get = (path) => ask("GET", path, "-")
   try {
-    for (const id of IDS) { await send("account", "open", { Open: { id } }); await send("account", "fund", { Deposit: { id, amount: 1000 } }) }
+    for (const id of IDS) { await send("account", "open", { Open: { id, owner: id } }); await send("account", "fund", { Deposit: { id, amount: 1000 } }) }
     const client = async (c) => {
       for (let i = 0; !stop; i++) {
         const id = IDS[(c + i) % 5], to = i % 7 === 0 ? "nobody" : IDS[(c + i * 3 + 1) % 5]
         if (i % 5 === 0) await send("trip", "s", { Start: { id: `${c}-${i}`, input: JSON.stringify({ a: id, b: to, each: 1, confirm_within_ms: 500, tell: "" }) } })
-        else if (to !== id) await send("account", `${c}-${i}`, { Transfer: { id, to, amount: 1 + (i % 9) } })
+        else if (to !== id) await send("transfer", `${c}-${i}`, { from: id, to, amount: 1 + (i % 9) })
         sent++
       }
     }
@@ -57,12 +57,18 @@ test("no money is lost or made while the runtime dies", { timeout: 90_000 }, asy
     let sum, rows
     while (true) {
       sum = 0
-      let events = 0
-      for (const id of IDS) sum += (await get(`/state/account?id=${id}`)).state.balance
-      for (const id of IDS) events += (await get(`/state/account?id=${id}`)).version - 1
+      let seen = 0, owned = 0, lines = 0
+      for (const id of IDS) {
+        sum += (await get(`/state/account?id=${id}`)).state.balance
+        const { state } = await get(`/state/statement?id=${id}`)
+        seen += state.balance
+        lines += state.movements
+        owned += (await get(`/state/wealth?id=${id}`)).state.sum
+      }
       rows = await db.prepare("SELECT SUM(total_in) - SUM(total_out) AS sum, SUM(movements) AS n FROM summaries").first()
-      if (sum === 5000 && rows.sum === 5000 && rows.n === events) break
-      assert.ok(Date.now() < end, `after ${sent} commands accounts hold ${sum}; the projection says ${JSON.stringify(rows)} for ${events} events`)
+      rows = { ...rows, seen, owned, lines }
+      if ([sum, rows.sum, seen, owned].every((x) => x === 5000) && rows.n === lines) break
+      assert.ok(Date.now() < end, `after ${sent} commands accounts hold ${sum}; it looks like ${JSON.stringify(rows)}`)
       await sleep(250)
     }
     // And it stays that way.

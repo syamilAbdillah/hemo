@@ -18,6 +18,7 @@ export async function run(dir) {
     compatibilityDate: "2026-12-01",
     durableObjects: { HEMO: { className: "Instance", useSQLite: true } },
     d1Databases: ["DB"],
+    r2Buckets: ["ARCHIVE"],
     queueProducers: { AUDIT: "bank-audit" },
     bindings: { HEMO_SECRET: SECRET, TELL_KEY: "key" },
   })

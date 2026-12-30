@@ -7,6 +7,8 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Instance"] }],
   // `wrangler d1 create bank` says the id. The tables make themselves.
   "d1_databases": [{ "binding": "DB", "database_name": "bank", "database_id": "00000000-0000-0000-0000-000000000000" }],
+  // Gets the events of accounts that were rolled up.
+  "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "bank-archive" }],
   "queues": {
     "producers": [{ "binding": "AUDIT", "queue": "bank-audit" }],
     "consumers": [{ "queue": "bank-audit" }]

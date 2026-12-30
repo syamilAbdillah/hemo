@@ -8,7 +8,7 @@ test "the model is put together well" { assert hemo.check(B) == [] }
 priv fn seeded() -> hemo.Local needs { hemo.Cell } {
     let l = hemo.local()
     for id in ["a", "b"] {
-        let _ = l.send(B, account.ACCOUNT, "open", account.Command.Open { id: id.clone() })
+        let _ = l.send(B, account.ACCOUNT, "open", account.Command.Open { id: id.clone(), owner: id.clone() })
         let _ = l.send(B, account.ACCOUNT, "fund", account.Command.Deposit { id: id.clone(), amount: 100 })
     }
     l
@@ -101,8 +101,8 @@ priv fn who(id: str) -> hemo.Who { hemo.Who { id: id.clone(), roles: if id == "t
 priv fn ask(by: str, method: str, path: str, query: Vec<hemo.Pair>, body: str = "") -> str {
     let c = hemo.Call { method: method.clone(), path: path.split("/"), params: hemo.Params { all: query.clone() }, key: "k", body: body.clone(), who: who(by) }
     match hemo.route(B, c) {
-        .Answer(r) => "${r.status}", .Object { stream, .. } => "object $stream", .Watch { stream, .. } => "watch $stream",
-        .Read { first, .. } => match first { .Some(f) => "read after ${f.stream}", .None => "read" }, .PokeAll { .. } => "poke",
+        .Answer(r) => "${r.status}", .Object { stream, first, .. } => if first.len() > 0 && first[0].op is .Seen { consumer, .. } { "object $stream after $consumer" } else { "object $stream" },
+        .Watch { stream, .. } => "watch $stream", .Read { first, .. } => if first.len() > 0 { "read after ${first[0].stream}" } else { "read" }, .PokeAll { .. } => "poke", .Progress => "progress",
     }
 }
 
@@ -114,8 +114,15 @@ test "access is refused unless it was given" {
     assert ask("ann", "POST", "commands/account", [], take) == "object account/ann"
     assert ask("bob", "POST", "commands/account", [], take) == "403" && ask("", "POST", "commands/account", [], take) == "401"
     assert ask("ann", "POST", "commands/account", [], give) == "403" && ask("t", "POST", "commands/account", [], give) == "object account/ann"
-    assert ask("ann", "GET", "events/account", id("ann")) == "object account/ann" && ask("ann", "GET", "events/account", id("bob")) == "403"
-    assert ask("ann", "GET", "events/account/watch", id("ann")) == "watch account/ann" && ask("ann", "GET", "state/order", id("ann")) == "403"
+    let pay = "{\"from\":\"ann\",\"to\":\"bob\",\"amount\":1}"
+    assert ask("t", "POST", "commands/account", [], "{\"Receive\":{\"id\":\"ann\",\"from\":\"x\",\"amount\":1,\"memo\":\"\"}}") == "403"
+    assert ask("ann", "POST", "commands/transfer", [], pay) == "object transfer/web:3:ann:k" && ask("bob", "POST", "commands/transfer", [], pay) == "403"
+    assert ask("t", "GET", "events/account", id("ann")) == "object account/ann" && ask("ann", "GET", "events/account", id("ann")) == "403"
+    // A view decides for itself.
+    assert ask("bob", "GET", "state/statement", id("ann")) == "object statement/ann" && ask("ann", "POST", "commands/statement", [], "\"None\"") == "404"
+    assert ask("ann", "GET", "state/statement", [hemo.Pair { name: "id", value: "ann" }, hemo.Pair { name: "at_least", value: "account/ann:3" }]) == "object statement/ann after to_statement"
+    assert ask("ann", "POST", "rewrites/account/forget-memos", id("ann"), "\"\"") == "403" && ask("t", "POST", "rewrites/account/forget-memos", id("ann"), "\"\"") == "object account/ann"
+    assert ask("t", "GET", "events/account/watch", id("ann")) == "watch account/ann" && ask("ann", "GET", "state/order", id("ann")) == "403"
     assert ask("ann", "DELETE", "instances/account", id("ann")) == "403" && ask("t", "DELETE", "instances/account", id("ann")) == "object account/ann"
     assert ask("ann", "POST", "poke", []) == "403" && ask("t", "POST", "poke", []) == "poke"
     assert ask("ann", "GET", "queries/summary", id("ann")) == "read" && ask("ann", "GET", "queries/summary", id("bob")) == "403" && ask("ann", "GET", "queries/total", []) == "403"

@@ -9,6 +9,7 @@
 // It needs three bindings: HEMO, the Durable Object `Instance`; DB, a D1 database; and the secret
 // HEMO_SECRET, of at least 32 characters, that signs the tokens of `token.js`. Nothing is decided here.
 import { DurableObject } from "cloudflare:workers"
+import { masked, open, seal } from "./sealed.js"
 import { verify } from "./token.js"
 
 const decoder = new TextDecoder()
@@ -22,9 +23,20 @@ const POKE_PAGE = 100
 const MAX_MEMORY = 32 * 1024 * 1024
 /** Closes a WebSocket whose token has ended. */
 const TOKEN_ENDED = 4001
+/** Closes the WebSocket of someone who may not read this any more. */
+const NOT_ALLOWED = 4003
+/** How long a command waits for the decision that has its instance. */
+const WAIT_MS = 10_000
+/** Code from before a deployment can still run for a while, and list instances. */
+const LATE_MS = 5 * 60_000
+/** Names no kind can have. */
+const BACKFILL = "~backfill"
+const KEYS = "~key/"
 
 const PROGRESS = `CREATE TABLE IF NOT EXISTS hemo_progress (projection TEXT NOT NULL, stream TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (projection, stream)) WITHOUT ROWID`
-const DIRECTORY = `CREATE TABLE IF NOT EXISTS hemo_instances (stream TEXT PRIMARY KEY) WITHOUT ROWID`
+const DIRECTORY = `CREATE TABLE IF NOT EXISTS hemo_instances (id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL UNIQUE)`
+// The projections and feeds that every instance has met.
+const CONSUMERS = `CREATE TABLE IF NOT EXISTS hemo_consumers (name TEXT PRIMARY KEY) WITHOUT ROWID`
 // Fails, and the whole batch with it, unless the row says `from`; no row counts as 0.
 const ADVANCE = `INSERT INTO hemo_progress (projection, stream, seq)
   VALUES (?1, ?2, CASE WHEN ?3 = 0 OR EXISTS (SELECT 1 FROM hemo_progress WHERE projection = ?1 AND stream = ?2) THEN ?4 END)
@@ -77,6 +89,10 @@ const json = (status, body, headers) => new Response(body, { status, headers: { 
 const problem = (status, error, detail = "", headers) => json(status, JSON.stringify({ error, detail, rejection: null }), headers)
 const report = (what) => console.error(JSON.stringify({ hemo: what }))
 const failed = (why) => ({ Failed: { why } })
+/** Gets the keys of `sealed.js`. */
+const keys = (env) => (subject, make) => env.HEMO.getByName(KEYS + subject).key({ make })
+/** To tell whether a state is the one that was sent last. */
+const hash = (text) => { let h = 5381; for (let i = 0; i < text.length; i++) h = (h * 33) ^ text.charCodeAt(i) | 0; return `${text.length}:${h}` }
 /** An `Arg`, as D1 wants it. */
 const plain = (arg) => (arg === "Null" ? null : Object.values(arg)[0].value)
 const prepare = (db, { sql, args }) => db.prepare(sql).bind(...args.map(plain))
@@ -85,20 +101,37 @@ const prepare = (db, { sql, args }) => db.prepare(sql).bind(...args.map(plain))
  * @param module the program, imported from its .wasm file
  * @param options.authenticate `async (token, env) => ({ id, roles, until_ms }) | null`, in place of
  *   `verify`
+ * @param options.observe `(what, env) => {}`, called for every call to an instance and every job, with how it
+ *   went and how long it took. For metrics and traces of your own. It must not throw.
  */
 export function hemo(module, options = {}) {
   const model = load(module)
   const authenticate = options.authenticate ?? ((token, env) => verify(env.HEMO_SECRET, token))
 
-  let tables
-  /** Makes the tables, once in the life of an isolate. */
-  const ready = (db) => (tables ??= db
-    .batch([PROGRESS, DIRECTORY, ...model("Tables").answer].map((x) => db.prepare(x)))
-    .catch((e) => { tables = undefined; throw e }))
+  const observe = options.observe ?? (() => {})
+
+  let prepared = false
+  /** Makes the tables, and has new projections and feeds given their history. Once in the life of an isolate. */
+  async function ready(env) {
+    if (prepared) return
+    const { tables, history } = model("Setup").answer
+    await env.DB.batch([PROGRESS, DIRECTORY, CONSUMERS, ...tables].map((x) => env.DB.prepare(x)))
+    const fresh = await unmet(env, history)
+    if (fresh.length) await env.HEMO.getByName(BACKFILL).backfill(fresh)
+    prepared = true
+  }
+  async function unmet({ DB }, history) {
+    const { results } = await DB.prepare("SELECT name FROM hemo_consumers").all()
+    const met = new Set(results.map((x) => x.name))
+    return history.filter((x) => !met.has(x))
+  }
 
   class Instance extends DurableObject {
     #lanes = new Set()
     #stream
+    /** Those who wait for a decision, by calling again when anything changes. */
+    #waiting = []
+    #sending = new Map()
 
     /** Asks the model, in one transaction. */
     #ask(stream, op) {
@@ -109,6 +142,7 @@ export function hemo(module, options = {}) {
         return out
       })
       if (wiped) {
+        for (const go of this.#waiting.splice(0)) go()
         this.#stream = undefined
         storage.deleteAlarm()
         storage.deleteAll()
@@ -116,6 +150,7 @@ export function hemo(module, options = {}) {
         return answer
       }
       if (!answer.changed) return answer
+      for (const go of this.#waiting.splice(0)) go()
       this.#stream = stream
       // No await since the transaction, so the alarm is stored with it or not at all.
       if (answer.wake_ms == null) storage.deleteAlarm()
@@ -130,12 +165,14 @@ export function hemo(module, options = {}) {
       this.#lanes.add(job.lane)
       this.ctx.waitUntil((async () => {
         let outcome
+        const from = Date.now()
         try {
           outcome = await this.#work(stream, job.work)
         } catch (e) {
           outcome = failed(String(e?.message ?? e))
         }
         this.#lanes.delete(job.lane)
+        observe({ job: job.lane, stream, ok: !outcome.Failed, ms: Date.now() - from }, this.env)
         if (outcome.Failed) report({ failed: job.lane, stream, why: outcome.Failed.why })
         try {
           this.#ask(stream, { Done: { task: job.task, outcome } })
@@ -155,7 +192,18 @@ export function hemo(module, options = {}) {
         if (status === 200) return "Ok"
         return status === 422 ? { Rejected: { why: JSON.parse(body).rejection } } : failed(`${to}: ${body}`)
       }
-      if (kind === "Fetch") return await request(w, env)
+      if (kind === "Ask") {
+        const all = await Promise.all(w.all.map((x) => env.HEMO.getByName(x.stream).call(x.stream, x.op)))
+        const bad = all.findIndex((x) => x.status !== 200)
+        return bad < 0 ? { Answered: { response: all[0] } } : failed(`${w.all[bad].stream}: ${all[bad].body}`)
+      }
+      if (kind === "Fetch") return await request({ ...w, request: { ...w.request, body: await open(w.request.body, keys(env)) } }, env)
+      if (kind === "Archive") {
+        const bucket = env[w.binding]
+        if (!bucket) return failed(`there is no bucket called ${w.binding}`)
+        await bucket.put(w.key, w.lines.join("\n") + "\n", { httpMetadata: { contentType: "application/jsonl" } })
+        return "Ok"
+      }
       if (kind === "Queue") {
         const queue = env[w.binding]
         if (!queue) return failed(`there is no queue called ${w.binding}`)
@@ -163,7 +211,7 @@ export function hemo(module, options = {}) {
         return "Ok"
       }
       const db = env.DB
-      await ready(db)
+      await ready(env)
       if (kind === "List") await db.prepare("INSERT INTO hemo_instances (stream) VALUES (?) ON CONFLICT DO NOTHING").bind(stream).run()
       if (kind === "Unlist") await db.prepare("DELETE FROM hemo_instances WHERE stream = ?").bind(stream).run()
       if (kind === "Erased") {
@@ -182,10 +230,25 @@ export function hemo(module, options = {}) {
     }
 
     /** `op` as in `object.blood`. For the Worker, and for other objects. */
-    call(stream, op) {
+    async call(stream, op) {
+      const from = Date.now()
+      const answer = await this.#answer(stream, op, from + WAIT_MS)
+      observe({ call: typeof op === "string" ? op : Object.keys(op)[0], stream, status: answer.status, root: op.Send?.root || op.Send?.command_id, ms: Date.now() - from }, this.env)
+      return answer
+    }
+
+    async #answer(stream, op, end) {
       try {
-        const { status, body } = this.#ask(stream, op)
-        return { status, body }
+        while (true) {
+          const { status, body } = this.#ask(stream, op)
+          if (status !== 423) return { status, body }
+          // A decision has it, or is still being made. Sent again, the command gets what came of it.
+          const left = end - Date.now()
+          if (left <= 0) return { status: 503, body: JSON.stringify({ error: "busy", detail: "", rejection: null }) }
+          let timer
+          await Promise.race([new Promise((go) => { this.#waiting.push(go) }), new Promise((go) => { timer = setTimeout(go, left) })])
+          clearTimeout(timer)
+        }
       } catch (e) {
         // The model trapped, or wrote too much. Nothing was recorded, and it would be the same again.
         report({ broken: "call", stream, why: String(e?.stack ?? e) })
@@ -193,7 +256,9 @@ export function hemo(module, options = {}) {
       }
     }
 
-    alarm() {
+    async alarm() {
+      const job = this.ctx.storage.kv.get("backfill")
+      if (job) return await this.#backfill(job)
       const stream = this.#stream ?? this.ctx.storage.kv.get("stream")
       if (!stream) return
       try {
@@ -205,15 +270,66 @@ export function hemo(module, options = {}) {
       }
     }
 
-    /** A WebSocket that gets every event after `after`. */
+    /** Has every instance meet `names`, which gives them their history. */
+    backfill(names) {
+      const { storage } = this.ctx
+      const job = storage.kv.get("backfill")
+      if (job && !job.late && names.every((x) => job.names.includes(x))) return
+      storage.kv.put("backfill", { names: [...new Set([...(job?.names ?? []), ...names])], after: 0, late: false })
+      storage.setAlarm(Date.now())
+    }
+
+    async #backfill(job) {
+      const { storage } = this.ctx
+      const { DB, HEMO } = this.env
+      const save = (next, ms) => {
+        // Someone may have asked for more meanwhile. Then it starts over.
+        if (JSON.stringify(storage.kv.get("backfill")) !== JSON.stringify(job)) return storage.setAlarm(Date.now())
+        if (next) { storage.kv.put("backfill", next); storage.setAlarm(Date.now() + ms) } else storage.kv.delete("backfill")
+      }
+      try {
+        const { results } = await DB.prepare("SELECT id, stream FROM hemo_instances WHERE id > ? ORDER BY id LIMIT ?").bind(job.after, POKE_PAGE).all()
+        const said = await Promise.all(results.map(({ stream }) => HEMO.getByName(stream).call(stream, { Meet: { expect: job.names } })))
+        // The deployment has not reached all of them. To meet twice does nothing.
+        if (said.some((x) => x.status === 409)) return save(job, 2000)
+        said.forEach((x, i) => { if (x.status !== 200) report({ broken: "backfill", stream: results[i].stream, why: x.body }) })
+        if (results.length) return save({ ...job, after: results.at(-1).id }, 0)
+        if (job.late) return save(undefined)
+        await DB.batch(job.names.map((x) => DB.prepare("INSERT INTO hemo_consumers (name) VALUES (?) ON CONFLICT DO NOTHING").bind(x)))
+        save({ ...job, late: true }, LATE_MS)
+      } catch (e) {
+        report({ broken: "backfill", why: String(e) })
+        storage.setAlarm(Date.now() + 10_000)
+      }
+    }
+
+    /** The key of the subject this object is for: made when `make`, forgotten when `forget`. */
+    async key({ make = false, forget = false } = {}) {
+      const { kv } = this.ctx.storage
+      if (forget) { await this.ctx.storage.deleteAll(); return null }
+      let key = kv.get("key")
+      if (!key && make) { key = crypto.getRandomValues(new Uint8Array(32)); kv.put("key", key) }
+      return key ?? null
+    }
+
+    /** A WebSocket that gets every event after `after`, or every state. */
     fetch(req) {
-      const { stream, after, until_ms } = JSON.parse(req.headers.get("hemo-watch"))
+      const { stream, after, who, state } = JSON.parse(decodeURIComponent(req.headers.get("hemo-watch")))
       const [client, server] = Object.values(new WebSocketPair())
       this.ctx.acceptWebSocket(server)
-      server.serializeAttachment({ at: after, until_ms })
+      server.serializeAttachment({ at: after, who, state })
       this.#show(stream, [server])
       const protocol = req.headers.get("sec-websocket-protocol")
       return new Response(null, { status: 101, webSocket: client, headers: protocol ? { "sec-websocket-protocol": "hemo" } : {} })
+    }
+
+    /** Sealed values are opened on the way out, so sending can take a moment. The order stays. */
+    #send(ws, text) {
+      if (!text.includes('"sealed"')) { if (!this.#sending.has(ws)) { ws.send(text); return } }
+      const before = this.#sending.get(ws) ?? Promise.resolve()
+      const mine = before.then(async () => { ws.send(await open(text, keys(this.env))) }).catch(() => { try { ws.close(1011) } catch { /* It is closed already. */ } })
+      this.#sending.set(ws, mine)
+      this.ctx.waitUntil(mine.then(() => { if (this.#sending.get(ws) === mine) this.#sending.delete(ws) }))
     }
 
     webSocketMessage() {}
@@ -226,15 +342,33 @@ export function hemo(module, options = {}) {
     #show(stream, sockets = this.ctx.getWebSockets()) {
       for (const ws of sockets) {
         try {
-          let { at, until_ms } = ws.deserializeAttachment()
-          if (until_ms && until_ms <= Date.now()) { ws.close(TOKEN_ENDED, "sign in again"); continue }
-          while (true) {
-            const { body } = this.#ask(stream, { Events: { after: at, limit: 100 } })
-            const { items, version } = JSON.parse(body)
-            for (const x of items) { ws.send(JSON.stringify(x)); at = x.meta.seq }
-            if (items.length === 0 || at >= version) break
+          const now = ws.deserializeAttachment()
+          const { who, state } = now
+          let { at } = now
+          if (who.until_ms && who.until_ms <= Date.now()) { ws.close(TOKEN_ENDED, "sign in again"); continue }
+          const get = (op) => {
+            const { status, body } = this.#ask(stream, op)
+            if (status === 200) return body
+            if (status !== 401 && status !== 403) throw new Error(body)
+            ws.close(NOT_ALLOWED, "not allowed")
           }
-          ws.serializeAttachment({ at, until_ms })
+          if (state) {
+            const body = get({ State: { who } })
+            if (body === undefined) continue
+            const seen = hash(body)
+            if (seen === now.seen) continue
+            this.#send(ws, body)
+            ws.serializeAttachment({ ...now, seen })
+            continue
+          }
+          let body
+          while ((body = get({ Events: { after: at, limit: 100, who } })) !== undefined) {
+            const { items, version, after } = JSON.parse(body)
+            for (const x of items) this.#send(ws, JSON.stringify(x))
+            at = after
+            if (at >= version) break
+          }
+          if (body !== undefined) ws.serializeAttachment({ ...now, at })
         } catch (e) {
           // The client comes back with the last number it got.
           report({ broken: "watch", stream, why: String(e) })
@@ -244,7 +378,7 @@ export function hemo(module, options = {}) {
     }
   }
 
-  async function answer(req, env) {
+  async function answer(req, env, ctx) {
     const url = new URL(req.url)
     const watch = req.headers.get("upgrade")?.toLowerCase() === "websocket"
     // A browser cannot give a WebSocket headers, but it can name protocols: ["hemo", token].
@@ -261,42 +395,58 @@ export function hemo(module, options = {}) {
     } catch {
       return problem(400, "bad_request", "the path does not decode")
     }
+    if (path[0] === "keys" && path.length === 1 && req.method === "DELETE") {
+      // Whoever may manage. The model says so about any other thing of theirs.
+      const { answer: may } = model({ Call: { call: { method: "GET", path: ["status"], params: { all: [] }, key: "", body: "", who: { id: who.id, roles: who.roles ?? [], until_ms: 0 } } } })
+      if (may !== "Progress") return json(may.Answer.reply.status, may.Answer.reply.body)
+      const subject = url.searchParams.get("subject")
+      if (!subject) return problem(400, "bad_request", "say whose, with ?subject=")
+      await env.HEMO.getByName(KEYS + subject).key({ forget: true })
+      return json(200, "true")
+    }
+    // Any request will do for new projections and feeds to start on their history. None has to wait for it.
+    if (!prepared) ctx.waitUntil(ready(env).catch((e) => report({ broken: "setup", why: String(e) })))
+    const body = req.method === "POST" ? await req.text() : ""
     const { answer: plan } = model({
       Call: { call: {
         method: req.method, path, params: { all: [...url.searchParams].map(([name, value]) => ({ name, value })) },
-        key: req.headers.get("idempotency-key") ?? "", body: req.method === "POST" ? await req.text() : "",
+        key: req.headers.get("idempotency-key") ?? "", body: masked(body),
         who: { id: who.id, roles: who.roles ?? [], until_ms: who.until_ms ?? 0 },
       } },
     })
+    if (plan === "Progress") await ready(env)
+    if (plan === "Progress") return json(200, JSON.stringify({ backfilling: await unmet(env, model("Setup").answer.history) }))
     const [kind, p] = Object.entries(plan)[0]
     if (kind === "Answer") return json(p.reply.status, p.reply.body)
+    const ask = ({ stream, op }) => env.HEMO.getByName(stream).call(stream, op)
+    if (p.first?.length && !(await Promise.all(p.first.map(ask))).every((x) => x.body === "true")) return problem(409, "not_yet", "", { "retry-after": "1" })
     if (kind === "Object") {
-      const { status, body } = await env.HEMO.getByName(p.stream).call(p.stream, p.op)
-      return json(status, body, status === 503 ? { "retry-after": "1" } : {})
+      // Only now it is known that they may, and that is when keys are made.
+      const [op] = Object.values(p.op)
+      for (const part of ["command", "input"]) if (typeof op?.[part] === "string") op[part] = await seal(body, keys(env))
+      const { status, body: said } = await ask(p)
+      return json(status, await open(said, keys(env)), status === 503 ? { "retry-after": "1" } : {})
     }
     if (kind === "Watch") {
       if (!watch) return problem(426, "bad_request", "this is a WebSocket")
-      const headers = new Headers({ upgrade: "websocket", "hemo-watch": JSON.stringify(p) })
+      const headers = new Headers({ upgrade: "websocket", "hemo-watch": encodeURIComponent(JSON.stringify(p)) })
       if (offered[0] === "hemo") headers.set("sec-websocket-protocol", "hemo")
       return await env.HEMO.getByName(p.stream).fetch("https://instance/", { headers })
     }
-    await ready(env.DB)
+    await ready(env)
     if (kind === "Read") {
-      if (p.first && (await env.HEMO.getByName(p.first.stream).call(p.first.stream, p.first.op)).body !== "true") {
-        return problem(409, "not_yet", "", { "retry-after": "1" })
-      }
       const { results } = await prepare(env.DB, p.statement).all()
-      return json(200, JSON.stringify(results))
+      return json(200, await open(JSON.stringify(results), keys(env)))
     }
-    const { results } = await env.DB.prepare("SELECT stream FROM hemo_instances WHERE stream > ? ORDER BY stream LIMIT ?").bind(p.after, POKE_PAGE).all()
+    const { results } = await env.DB.prepare("SELECT id, stream FROM hemo_instances WHERE id > ? ORDER BY id LIMIT ?").bind(Number(p.after) || 0, POKE_PAGE).all()
     await Promise.all(results.map(({ stream }) => env.HEMO.getByName(stream).call(stream, "Poke")))
-    return json(200, JSON.stringify({ poked: results.length, after: results.length === POKE_PAGE ? results.at(-1).stream : null }))
+    return json(200, JSON.stringify({ poked: results.length, after: results.length === POKE_PAGE ? results.at(-1).id : null }))
   }
 
   const worker = {
-    async fetch(req, env) {
+    async fetch(req, env, ctx) {
       try {
-        return await answer(req, env)
+        return await answer(req, env, ctx)
       } catch (e) {
         report({ broken: "request", why: String(e?.stack ?? e) })
         // The object may be moving, or D1 busy. With the same key it is safe to send it again.

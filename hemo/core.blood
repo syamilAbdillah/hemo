@@ -20,7 +20,7 @@ pub struct Ctx {
 }
 
 /// What is stored next to an event.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Meta {
     pub stream: str
     pub seq: u64
@@ -56,6 +56,14 @@ pub trait Aggregate<S, C, E, R> {
     fn invariant(_a: Self, _s: S) -> Option<str> { .None }
     /// The same for a step from one state to the next, over a whole command.
     fn transition(_a: Self, _before: S, _after: S) -> Option<str> { .None }
+    /// One event that stands for the whole history, so that the events before it can go. `evolve` must turn
+    /// it back into `s`, from the initial state and from `s` itself; if it does not, nothing goes.
+    /// Projections and feeds that are added later get to see it, those that saw the events do not.
+    fn roll_up(_a: Self, _s: S) -> Option<E> { .None }
+    /// Rolls up after so many events. 0: never.
+    fn roll_up_after(_a: Self) -> u64 { 0 }
+    /// The R2 bucket, by its binding, that gets the events before they go. Empty: they are deleted.
+    fn archive(_a: Self) -> str { "" }
 }
 
 /// An aggregate together with its types, so that calls such as `hemo.send(ACCOUNT, ..)` need none.
@@ -63,9 +71,15 @@ pub trait Aggregate<S, C, E, R> {
 pub struct Of<A, S, C, E, R> { pub it: A }
 
 /// Who hears of an aggregate's events.
-pub trait Subscribers<C, E> {
-    fn wire(a: Self, mut w: Wire<C, E>);
+pub trait Subscribers<S, C, E> {
+    fn wire(a: Self, mut w: Wire<S, C, E>);
 }
+
+/// Where a type is needed and there is nothing to say.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum Nothing { None }
+
+impl Keyed for Nothing { fn key(_c: Self) -> str { "" } }
 
 /// What a policy wants done about one event.
 pub enum Step<C> {
@@ -76,6 +90,9 @@ pub enum Step<C> {
     /// Takes back what the same instance armed with `After`. Best effort: the command may already be on
     /// its way, so `decide` must cope with it.
     Cancel(str)
+    /// Calls another system, at least once: it gets an `Idempotency-Key` that is the same every time. No
+    /// answer, 429 and 5xx are tried again until there is another answer, which `answered` gets.
+    Fetch(Request)
 }
 
 /// Reacts to one source's events `E` with commands `C` for another (or the same) aggregate, which
@@ -95,6 +112,22 @@ pub trait Policy<E, C, R, B> {
     /// What to tell the source when `c` was rejected. The rejection is final. The source must not
     /// reject these in turn: that is treated as a failure and retried.
     fn rejected(_p: Self, _e: E, _m: Meta, _c: C, _why: R) -> Vec<B> { [] }
+    /// What to tell the source about the answer to a `Fetch`. The same goes for rejecting it.
+    fn answered(_p: Self, _e: E, _m: Meta, _r: Request, _a: Response) -> Vec<B> { [] }
+}
+
+/// Corrects events that were recorded: what somebody wants forgotten, or what never should have been there.
+/// `I` is what one run is given. Views and projections are put right too. What policies, queues and sagas did
+/// is done, and stays.
+pub trait Rewrite<E, I> {
+    fn name(r: Self) -> str;
+    fn change(r: Self, e: E, m: Meta, i: I) -> Change<E>;
+}
+
+pub enum Change<E> {
+    Keep
+    To(E)
+    Remove
 }
 
 /// A value for a `?` in SQL.
@@ -121,11 +154,27 @@ pub fn text(s: str) -> Arg { .Text(s.clone()) }
 /// instance come in order, those of different instances in any order, so keep a row for each and add
 /// rows up in the query.
 pub trait Projection<E> {
-    /// To change what it computes, give it a new name and new tables, and poke every instance.
+    /// To change what it computes, give it a new name and new tables.
     fn name(p: Self) -> str;
     /// `CREATE TABLE IF NOT EXISTS ..`, and indexes the same way. Run before the first use.
     fn tables(p: Self) -> Vec<str>;
     fn project(p: Self, e: E, m: Meta) -> Vec<Stmt>;
-    /// Removes what is kept about an instance that is erased. Can run more than once.
+    /// Removes what is kept about an instance, when it is erased or before its events are projected anew after
+    /// a `Rewrite`. Can run more than once.
     fn erased(_p: Self, _id: str) -> Vec<Stmt> { [] }
+}
+
+/// A value that is stored encrypted, with a key for `subject`, usually a person. The host seals and opens it:
+/// clients send and get `{"subject": .., "plain": ..}`, the model never sees what it says. `DELETE
+/// /keys?subject=` forgets the key, and with it what every copy of the value says: it is `null` from then on.
+///
+/// Whoever sends it says whose it is, so `decide` has to check the subject.
+@derive(Eq, Show, std.Json)
+pub struct Sealed { pub subject: str, pub sealed: str }
+
+/// What clients see.
+impl std.JsonSchema for Sealed {
+    fn json_schema() -> std.json.Value {
+        std.json.Value.parse("{\"type\":\"object\",\"title\":\"Sealed\",\"properties\":{\"subject\":{\"type\":\"string\"},\"plain\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"subject\",\"plain\"]}") ?? .Null
+    }
 }

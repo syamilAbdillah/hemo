@@ -38,8 +38,18 @@ pub enum Input {
     Object { stream: str, now_ms: u64, op: hemo.Op }
     /// Answered with a `Plan`.
     Call { call: hemo.Call }
-    /// Answered with the statements that make every projection's tables.
-    Tables
+    /// Answered with a `Setup`.
+    Setup
+    /// Answered with a `hemo.Contract` for each kind.
+    Contract
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Setup {
+    /// The statements that make every projection's tables.
+    pub tables: Vec<str>
+    /// The projections and feeds, which get history from before they were deployed.
+    pub history: Vec<str>
 }
 
 /// Answers one call from the host.
@@ -50,11 +60,17 @@ pub fn serve<M: hemo.Model + hemo.Site>(m: M, size: u32) needs { Host, hemo.Cell
         .Err(_) => std.json.encode<hemo.Reply>(hemo.problem(400, "bad_request", "the call does not decode")),
         .Ok(.Object { stream, now_ms, op }) => std.json.encode<hemo.Reply>(hemo.run_object(m, stream, now_ms, op)),
         .Ok(.Call(c)) => std.json.encode<hemo.Plan>(hemo.route(m, c)),
-        .Ok(.Tables) => {
-            let all: Vec<str> = []
-            for a in hemo.answer(m, .About).about { for c in a.consumers { if c.role is .Projection(tables) { for t in tables { all.push(t.clone()) } } } }
-            std.json.encode<Vec<str>>(all)
+        .Ok(.Setup) => {
+            let x = Setup { tables: [], history: [] }
+            for a in hemo.answer(m, .About).about {
+                for c in a.consumers {
+                    if c.role is .Projection(tables) { for t in tables { x.tables.push(t.clone()) } }
+                    if c.role is .Projection(_) | .Feed(_) { x.history.push(c.name.clone()) }
+                }
+            }
+            std.json.encode<Setup>(x)
         }
+        .Ok(.Contract) => std.json.encode<Vec<hemo.Contract>>(hemo.answer(m, .Contract).contracts),
     }
     Host.output(std.bytes.of_str(out))
 }

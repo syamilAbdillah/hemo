@@ -1,12 +1,22 @@
 {
   "name": "hemo",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Runs a Hemo model, written in Blood, on Cloudflare Workers and Durable Objects",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./hemo_worker/hemo.js",
-    "./token": "./hemo_worker/token.js"
+    "./token": "./hemo_worker/token.js",
+    "./client": {
+      "types": "./hemo_worker/client.d.ts",
+      "default": "./hemo_worker/client.js"
+    }
   },
-  "files": ["hemo_worker/*.js"]
+  "files": [
+    "hemo_worker/*.js",
+    "hemo_worker/*.d.ts"
+  ],
+  "bin": {
+    "hemo-types": "./hemo_worker/types.js"
+  }
 }

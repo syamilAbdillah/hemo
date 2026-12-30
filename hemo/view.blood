@@ -1,0 +1,74 @@
+/// Read models that the platform keeps and guards: one object for each id, which holds its history and can be
+/// watched. For questions over many ids at once there is `Projection`.
+namespace hemo
+
+/// `S` is what readers see. `E` is what it is made of: entries in the view's own words, which its feeds make
+/// from the events of aggregates or of other views. Readers can follow them, like a statement line by line.
+pub trait View<S, E> {
+    /// Like `Aggregate.kind`.
+    fn kind(v: Self) -> str;
+    /// Raise it when `S` or `evolve` changes: the state is then folded again from the entries. If a feed
+    /// has to make other entries, give the view and the feed new names.
+    fn state_version(_v: Self) -> u64 { 1 }
+    fn initial(v: Self) -> S;
+    fn evolve(v: Self, s: S, e: E, m: Meta) -> S;
+    /// Asked for every read, and again for every change while someone watches.
+    fn may_read(_v: Self, _who: Who, _id: str, _s: S) -> bool { false }
+    /// Whoever hears of its entries: feeds of other views, projections, policies and queues.
+    fn wire(_v: Self, mut _w: Wire<S, Nothing, E>) {}
+}
+
+/// Brings the events of a source to a view. Gets all history, also what was recorded before it was deployed.
+/// Every view gets every entry exactly once, and those from one instance in their order.
+pub trait Feed<S, E, V> {
+    /// Names its place in every instance's history. No other consumer may have it.
+    fn name(f: Self) -> str;
+    /// Which views it concerns, by id, and what to tell them. `s` is the source's state after the event. It
+    /// must say the same every time.
+    fn route(f: Self, e: E, s: S, m: Meta) -> Vec<(str, V)>;
+}
+
+/// The aggregate underneath a view. Nobody can send it commands.
+@derive(Copy)
+pub struct Viewing<V> { pub it: V }
+
+/// A view, for whoever asks for an `Of`: `w.feed(Statements {}, hemo.view(Statement {}))`.
+pub fn view<V: View<S, E> + std.Copy, S, E>(v: V) -> Of<Viewing<V>, S, Nothing, E, Nothing> { Of { it: Viewing { it: v } } }
+
+impl<V: View<S, E>, S, E> Aggregate<S, Nothing, E, Nothing> for Viewing<V> {
+    fn kind(a: Self) -> str { View.kind(a.it) }
+    fn state_version(a: Self) -> u64 { View.state_version(a.it) }
+    fn initial(a: Self) -> S { View.initial(a.it) }
+    fn decide(_a: Self, _s: S, _c: Nothing, _ctx: Ctx) -> Result<Vec<E>, Nothing> { .Err(.None) }
+    fn evolve(a: Self, s: S, e: E, m: Meta) -> S { View.evolve(a.it, s, e, m) }
+}
+
+impl<V: View<S, E>, S, E> Subscribers<S, Nothing, E> for Viewing<V> { fn wire(a: Self, mut w: Wire<S, Nothing, E>) { View.wire(a.it, mut w) } }
+
+/// Lists a view in the model.
+pub fn Parts.view<V: View<S, E> + std.Copy, S: std.Json + std.JsonSchema, E: std.Json + std.JsonSchema + std.Storable>(mut p: Parts, v: V) {
+    if p.ask is .MayRead { kind, id, state, who } {
+        if kind != View.kind(v) { return }
+        p.answer.known = true
+        match move (try std.json.decode<S>(state)) { .Ok(s) => { p.answer.allowed = View.may_read(v, who, id, s) }, .Err(_) => { p.answer.fault = .Some("the saved state does not decode") } }
+        return
+    }
+    p.list(view(v), .View)
+}
+
+/// Feeds a view with this source's events.
+pub fn Wire.feed<F: Feed<S, E, D>, A: Aggregate<U, Nothing, D, Nothing>, U, D: std.Json, S: std.Json, C, E>(mut w: Wire<S, C, E>, f: F, target: Of<A, U, Nothing, D, Nothing>) {
+    let name = Feed.name(f)
+    match w.job {
+        .About => w.consumers.push(Consumer { name: move name, role: .Feed { target: Aggregate.kind(target.it) } }),
+        .Route { consumer } => {
+            if consumer != name { return }
+            w.out.known = true
+            for i in 0..w.events.len() {
+                let s = std.json.decode<S>(w.states[i]) ?? { w.out.fault = .Some("the state does not survive JSON"); return }
+                for x in Feed.route(f, w.events[i], s, w.metas[i]) { w.out.routed.push(Routed { seq: w.metas[i].seq, id: x.0.clone(), event: std.json.encode<D>(x.1) }) }
+            }
+        }
+        _ => (),
+    }
+}

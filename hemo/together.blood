@@ -1,0 +1,139 @@
+/// Commands that several instances decide together: all of them record what it comes to, or none does.
+///
+/// A decision has an object of its own for each command, which locks the instances one after the other,
+/// always in the same order, decides, writes down what it decided, and tells them. Writing it down is the
+/// moment it happens. If anything stops, the object goes on from what it had written.
+namespace hemo
+
+/// ```
+/// impl hemo.Decision<Pay, Rejection> for Payment {
+///     fn kind(_d: Self) -> str { "pay" }
+///     fn reads(_d: Self, c: Pay, mut r: hemo.Reads) { r.add(ACCOUNT, c.from); r.add(ACCOUNT, c.to) }
+///     fn decide(_d: Self, mut t: hemo.Together, c: Pay, _ctx: hemo.Ctx) -> Result<(), Rejection> {
+///         t.send(ACCOUNT, Command.Withdraw { id: c.from.clone(), amount: c.amount })?
+///         t.send(ACCOUNT, Command.Deposit { id: c.to.clone(), amount: c.amount })
+///     }
+/// }
+/// ```
+///
+/// While it runs, usually for some milliseconds, other commands to these instances wait.
+pub trait Decision<C, R> {
+    /// Like `Aggregate.kind`. Each of its instances is one command, with the command id for an id.
+    fn kind(d: Self) -> str;
+    /// Every instance it may look at. It must depend on the command only.
+    fn reads(d: Self, c: C, mut r: Reads);
+    /// If it says no, nothing is recorded anywhere, whatever it did to `t`. `ctx.stream` and `ctx.version` say
+    /// nothing here.
+    fn decide(d: Self, mut t: Together, c: C, ctx: Ctx) -> Result<(), R>;
+}
+
+pub struct Reads { priv streams: Vec<str> }
+
+pub fn Reads.add<A: Aggregate<S, C, E, R>, S, C, E, R>(mut r: Reads, h: Of<A, S, C, E, R>, id: str) {
+    let stream = "${Aggregate.kind(h.it)}/$id"
+    if !r.streams.contains(stream) { r.streams.push(move stream) }
+}
+
+/// An instance while a decision has it.
+@derive(Eq, Show, std.Json)
+pub struct Held {
+    pub stream: str
+    pub version: u64
+    pub state_version: u64
+    pub state: str
+    /// What it is to record.
+    pub events: Vec<str> = []
+}
+
+/// The instances a decision has read.
+pub struct Together { priv held: Vec<Held>, priv ctx: Ctx, priv fault: Option<str> }
+
+priv fn Together.find(mut t: Together, stream: str) -> Option<u64> {
+    for i in 0..t.held.len() { if t.held[i].stream == stream { return .Some(i) } }
+    t.fault = .Some("`reads` does not name $stream")
+    .None
+}
+
+priv fn Together.now<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(mut t: Together, h: Of<A, S, C, E, R>, i: u64) -> S {
+    match move (try std.json.decode<S>(t.held[i].state)) { .Ok(s) => move s, .Err(_) => { t.fault = .Some("the state of ${t.held[i].stream} does not decode"); Aggregate.initial(h.it) } }
+}
+
+/// The state, with what was recorded so far.
+pub fn Together.state<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(mut t: Together, h: Of<A, S, C, E, R>, id: str) -> S {
+    let i = t.find("${Aggregate.kind(h.it)}/$id") ?? return Aggregate.initial(h.it)
+    t.now(h, i)
+}
+
+/// Has the instance decide a command by its own rules, and records what it says.
+pub fn Together.send<A: Aggregate<S, C, E, R>, S: std.Json, C: Keyed, E: std.Json, R>(mut t: Together, h: Of<A, S, C, E, R>, c: C) -> Result<(), R> {
+    let i = t.find("${Aggregate.kind(h.it)}/${Keyed.key(c)}") ?? return .Ok(())
+    let s = t.now(h, i)
+    let events = Aggregate.decide(h.it, s, c, t.ctx_of(i))?
+    t.add(h, i, s, events)
+    .Ok(())
+}
+
+/// Records events that no command of the instance leads to. Its rules still hold for them.
+pub fn Together.record<A: Aggregate<S, C, E, R>, S: std.Json, C, E: std.Json, R>(mut t: Together, h: Of<A, S, C, E, R>, id: str, events: Vec<E>) {
+    let i = t.find("${Aggregate.kind(h.it)}/$id") ?? return
+    let s = t.now(h, i)
+    t.add(h, i, s, events)
+}
+
+priv fn Together.ctx_of(t: Together, i: u64) -> Ctx {
+    let h: view Held = t.held[i]
+    Ctx { stream: h.stream.clone(), id: id_of(h.stream), version: h.version + h.events.len(), ..t.ctx.clone() }
+}
+
+priv fn Together.add<A: Aggregate<S, C, E, R>, S: std.Json, C, E: std.Json, R>(mut t: Together, h: Of<A, S, C, E, R>, i: u64, s: S, events: Vec<E>) {
+    let out = Answer.empty()
+    advance(h, s, events, t.ctx_of(i), mut out)
+    if out.fault is .Some(why) { t.fault = .Some(why.clone()); return }
+    t.held[i].state = out.text.clone()
+    for e in out.events { t.held[i].events.push(e.clone()) }
+}
+
+/// The aggregate that stands for a decision, so that policies, sagas and tests can send to it.
+@derive(Copy)
+pub struct Deciding<D> { pub it: D }
+
+/// A decision, for whoever asks for an `Of`: `f.send("pay", hemo.together(Payment {}), Pay { .. })`.
+pub fn together<D: Decision<C, R> + std.Copy, C, R>(d: D) -> Of<Deciding<D>, Nothing, C, Nothing, R> { Of { it: Deciding { it: d } } }
+
+impl<D: Decision<C, R>, C, R> Aggregate<Nothing, C, Nothing, R> for Deciding<D> {
+    fn kind(a: Self) -> str { Decision.kind(a.it) }
+    fn initial(_a: Self) -> Nothing { .None }
+    fn decide(_a: Self, _s: Nothing, _c: C, _ctx: Ctx) -> Result<Vec<Nothing>, R> { .Ok([]) }
+    fn evolve(_a: Self, _s: Nothing, _e: Nothing, _m: Meta) -> Nothing { .None }
+}
+
+/// Lists a decision in the model.
+pub fn Parts.decision<D: Decision<C, R>, C: std.Json + std.JsonSchema, R: std.Json + std.JsonSchema>(mut p: Parts, d: D) {
+    let me = Decision.kind(d)
+    match p.ask {
+        .About => p.answer.about.push(About { kind: move me, state_version: 1, consumers: [], sort: .Decision, roll_up_after: 0, archive: "" }),
+        .Contract => p.answer.contracts.push(Contract { kind: move me, sort: .Decision, state: std.JsonSchema.json_schema<Nothing>(), command: std.JsonSchema.json_schema<C>(), event: std.JsonSchema.json_schema<Nothing>(), rejection: std.JsonSchema.json_schema<R>() }),
+        .Key { kind, command } | .Reads { kind, command } => {
+            if kind != me { return }
+            p.answer.known = true
+            let c = std.json.decode<C>(command) ?? { p.answer.fault = .Some("the command does not decode"); return }
+            let r = Reads { streams: [] }
+            Decision.reads(d, c, mut r)
+            p.answer.streams = r.streams.clone()
+        }
+        .Together { kind, command, held, ctx } => {
+            if kind != me { return }
+            p.answer.known = true
+            let c = std.json.decode<C>(command) ?? { p.answer.fault = .Some("the command does not decode"); return }
+            let t = Together { held: held.clone(), ctx: ctx.clone(), fault: .None }
+            let said = Decision.decide(d, mut t, c, ctx)
+            if t.fault is .Some(why) { p.answer.fault = .Some(why.clone()); return }
+            match said {
+                .Err(why) => { p.answer.rejected = .Some(std.json.encode<R>(why)) }
+                // An object each, in the order of `held`.
+                .Ok(_) => for h in t.held { p.answer.events.push(std.json.encode<Vec<str>>(h.events)) },
+            }
+        }
+        _ => (),
+    }
+}

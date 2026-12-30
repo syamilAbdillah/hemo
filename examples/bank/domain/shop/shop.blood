@@ -2,27 +2,27 @@
 /// that is refused. A trip is a saga with undo.
 namespace shop
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub enum Status { New, Placed, Paid, Cancelled }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub struct State { pub status: Status }
 
-@derive(Eq, Show, std.Json, hemo.Keyed)
+@derive(Eq, Show, std.Json, std.JsonSchema, hemo.Keyed)
 pub enum Command {
     Place { id: str, account: str, amount: u64 }
     MarkPaid { id: str }
     Cancel { id: str }
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub enum Event {
     Placed { id: str, account: str, amount: u64 }
     Paid
     Cancelled
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub enum Rejection { AlreadyPlaced, NotPlaced }
 
 @derive(Copy)
@@ -46,8 +46,8 @@ impl hemo.Aggregate<State, Command, Event, Rejection> for Order {
     }
 }
 
-impl hemo.Subscribers<Command, Event> for Order {
-    fn wire(_a: Self, mut w: hemo.Wire<Command, Event>) { w.policy(Payment {}, account.ACCOUNT) }
+impl hemo.Subscribers<State, Command, Event> for Order {
+    fn wire(_a: Self, mut w: hemo.Wire<State, Command, Event>) { w.policy(Payment {}, account.ACCOUNT) }
 }
 
 @derive(Copy)
@@ -77,7 +77,7 @@ pub struct Booking {}
 pub fn trips() -> hemo.Of<hemo.Progress, hemo.SagaState, hemo.SagaCommand, hemo.SagaEvent, hemo.SagaRejection> { hemo.saga("trip") }
 
 /// `tell` is a URL that hears of a booked trip, or empty.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Trip { pub a: str, pub b: str, pub each: u64, pub confirm_within_ms: u64, pub tell: str = "" }
 
 impl hemo.Saga<Trip, str> for Booking {
