@@ -29,7 +29,7 @@ What is here:
 
 ## Try the example
 
-You need Blood 0.0.26, Clang with `wasm-ld`, and Node.
+You need Blood 0.0.27, Clang with `wasm-ld`, and Node.
 
 ```sh
 cd examples/bank
