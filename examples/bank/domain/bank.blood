@@ -1,0 +1,32 @@
+/// What the example is made of, and who may do what.
+namespace bank
+
+@derive(Copy)
+pub struct Bank {}
+
+impl hemo.Model for Bank {
+    fn parts(_m: Self, mut p: hemo.Parts) {
+        p.aggregate(account.ACCOUNT)
+        p.aggregate(shop.ORDER)
+        p.saga(shop.Booking {})
+    }
+}
+
+priv fn is_teller(who: hemo.Who) -> bool { who.roles.contains("teller") }
+
+/// A user may move and look at their own account's money. `teller` may do anything.
+impl hemo.Site for Bank {
+    fn may_send(_s: Self, who: hemo.Who, kind: str, id: str, command: str) -> bool {
+        if is_teller(who) { return true }
+        if who.id == "" || kind != "account" || id != who.id { return false }
+        match move (try std.json.decode<account.Command>(command)) { .Ok(.Withdraw { .. }) | .Ok(.Transfer { .. }) => true, _ => false }
+    }
+    fn may_read(_s: Self, who: hemo.Who, kind: str, id: str) -> bool { is_teller(who) || (who.id != "" && kind == "account" && id == who.id) }
+    fn may_manage(_s: Self, who: hemo.Who) -> bool { is_teller(who) }
+    fn query(_s: Self, who: hemo.Who, name: str, p: hemo.Params) -> hemo.Query {
+        if name == "total" { return if is_teller(who) { account.summary_of_all() } else { .Refused } }
+        if name != "summary" { return .Unknown }
+        let id = p.get("id") ?? return .Bad("say which one, with ?id=")
+        if is_teller(who) || (who.id != "" && id == who.id) { account.summary_of(id) } else { .Refused }
+    }
+}

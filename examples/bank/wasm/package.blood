@@ -1,0 +1,12 @@
+/// The bank as WebAssembly.
+Package {
+    name: "bank_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["hemo_call"] }
+    deps: [
+        Dep { name: "bank", caps: [] }
+        Dep { name: "hemo", caps: [] }
+        Dep { name: "hemo_worker", caps: [], allow_ffi: true }
+    ]
+}

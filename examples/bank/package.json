@@ -1,0 +1,13 @@
+{
+  "name": "bank",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "cd ../.. && blood build bank_wasm --target wasm32-unknown-unknown --emit cdylib -o examples/bank/bank.wasm",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "WRANGLER_HIDE_BANNER=true wrangler deploy --dry-run --outdir dist && node --test --test-force-exit test/*.test.js"
+  },
+  "dependencies": { "hemo": "file:../.." },
+  "devDependencies": { "wrangler": "^4.0.0" }
+}

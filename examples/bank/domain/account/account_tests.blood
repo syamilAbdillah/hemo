@@ -1,0 +1,80 @@
+namespace account
+
+const M: Accounts = Accounts {}
+
+priv fn send(mut l: hemo.Local, id: str, c: Command) -> Result<u64, hemo.SendError<Rejection>> needs { hemo.Cell } { l.send(M, ACCOUNT, id, c) }
+
+/// Account `a` with 70.
+priv fn seeded() -> hemo.Local needs { hemo.Cell } {
+    let l = hemo.local()
+    let _ = send(mut l, "c1", Command.Open { id: "a" })
+    let _ = send(mut l, "c2", dep(100))
+    let _ = send(mut l, "c3", wd(30))
+    l
+}
+
+priv fn balance(mut l: hemo.Local, id: str) -> u64 needs { hemo.Cell } { l.state(M, ACCOUNT, id).balance }
+
+test "a retried command is decided once" {
+    provide { hemo.Cell.Memory } {
+        let l = hemo.local()
+        assert send(mut l, "c1", Command.Open { id: "a" }) is .Ok(1)
+        assert send(mut l, "c2", dep(100)) is .Ok(2)
+        assert send(mut l, "c2", dep(100)) is .Ok(2)
+        assert send(mut l, "c2", dep(999)) is .Err(.Refused { status: 409, .. })
+        assert send(mut l, "c3", wd(101)) is .Err(.Rejected(.Insufficient { balance: 100 }))
+        assert send(mut l, "c4", dep(1)) is .Ok(3)
+        // A rejection is final too, even if it would succeed by now.
+        assert send(mut l, "c3", wd(101)) is .Err(.Rejected(.Insufficient { balance: 100 }))
+    }
+}
+
+test "a projection gets each movement once" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        l.settle(M)
+        l.settle(M)
+        assert l.sql.len() == 2 && l.sql[0].args == [hemo.text("a"), hemo.Arg.Int(100), hemo.Arg.Int(0)] && l.sql[1].args[2] == .Int(30)
+        assert l.messages.len() == 3 && l.messages[0].contains("\"seq\":1") && l.messages[0].contains("\"event\":{\"Opened\"")
+    }
+}
+
+test "a transfer arrives, and comes back when the other account refuses it" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        let _ = send(mut l, "b1", Command.Open { id: "b" })
+        assert send(mut l, "t1", Command.Transfer { id: "a", to: "b", amount: 50 }) is .Ok(_)
+        assert send(mut l, "t2", Command.Transfer { id: "a", to: "nobody", amount: 20 }) is .Ok(_)
+        assert balance(mut l, "a") == 0
+        l.settle(M)
+        assert balance(mut l, "a") == 20 && balance(mut l, "b") == 50
+        // What followed from the transfer still says which command it was, and who acted.
+        let got = l.events(M, ACCOUNT, "b")
+        assert got[1].meta.root == "t1" && got[1].meta.actor == "policy:transfers"
+    }
+}
+
+test "only an account that never got money closes after a day" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        let _ = send(mut l, "b1", Command.Open { id: "b" })
+        l.settle(M)
+        l.now_ms += FUND_WITHIN_MS - 1
+        l.settle(M)
+        assert l.state(M, ACCOUNT, "b").status is .Open
+        l.now_ms += 1
+        l.settle(M)
+        assert l.state(M, ACCOUNT, "b").status is .Closed
+        assert l.state(M, ACCOUNT, "a").status is .Open
+    }
+}
+
+test "a story reads like one" {
+    let s = hemo.story(ACCOUNT)
+    s.given([Event.Opened { id: "a" }, Event.Deposited { amount: 10 }])
+    s.when(wd(4))
+    s.then([Event.Withdrew { amount: 4 }])
+    s.when(wd(7))
+    s.rejected(Rejection.Insufficient { balance: 6 })
+    s.holds(State { status: .Open, funded: true, balance: 6 })
+}

@@ -1,0 +1,8 @@
+/// Runs a Hemo model as WebAssembly in a Cloudflare Worker, together with `hemo.js`.
+Package {
+    name: "hemo_worker"
+    version: "0.2.0"
+    caps: []
+    ffi: Ffi { symbols: ["hemo_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+    deps: [Dep { name: "hemo", caps: [] }]
+}

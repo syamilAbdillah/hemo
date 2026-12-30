@@ -1,0 +1,133 @@
+namespace bank
+
+const B: Bank = Bank {}
+
+test "the model is put together well" { assert hemo.check(B) == [] }
+
+/// Accounts `a` and `b` with 100 each.
+priv fn seeded() -> hemo.Local needs { hemo.Cell } {
+    let l = hemo.local()
+    for id in ["a", "b"] {
+        let _ = l.send(B, account.ACCOUNT, "open", account.Command.Open { id: id.clone() })
+        let _ = l.send(B, account.ACCOUNT, "fund", account.Command.Deposit { id: id.clone(), amount: 100 })
+    }
+    l
+}
+
+priv fn money(mut l: hemo.Local) -> (u64, u64) needs { hemo.Cell } { (l.state(B, account.ACCOUNT, "a").balance, l.state(B, account.ACCOUNT, "b").balance) }
+
+test "an order is paid once, or cancelled when the account refuses" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        assert l.send(B, shop.ORDER, "p1", shop.Command.Place { id: "1", account: "a", amount: 60 }) is .Ok(_)
+        l.settle(B)
+        assert l.send(B, shop.ORDER, "p2", shop.Command.Place { id: "2", account: "a", amount: 60 }) is .Ok(_)
+        l.settle(B)
+        assert l.state(B, shop.ORDER, "1").status is .Paid
+        assert l.state(B, shop.ORDER, "2").status is .Cancelled
+        assert money(mut l) == (40, 100)
+    }
+}
+
+priv fn plan(b: str, tell: str = "") -> hemo.SagaCommand { hemo.starting("t", shop.Trip { a: "a", b: b.clone(), each: 40, confirm_within_ms: 60_000, tell: tell.clone() }) }
+
+priv fn trip(mut l: hemo.Local) -> str needs { hemo.Cell } {
+    let s = l.state(B, shop.trips(), "t")
+    "${std.json.encode<hemo.SagaPhase>(s.phase)} ${s.result}"
+}
+
+test "a saga waits for a signal, and does every step once" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        assert l.send(B, shop.trips(), "s1", plan("b")) is .Ok(_)
+        assert l.send(B, shop.trips(), "s2", plan("b")) is .Ok(_)
+        assert l.send(B, shop.trips(), "s3", plan("x")) is .Err(.Rejected(.InUse))
+        l.settle(B)
+        assert trip(mut l) == "\"Running\" " && money(mut l) == (60, 60)
+        assert l.send(B, shop.trips(), "ok", hemo.signalling("t", "confirm", "mom")) is .Ok(_)
+        l.settle(B)
+        assert trip(mut l) == "\"Done\" \"confirmed by mom\""
+        // The timer that is no longer needed changes nothing.
+        l.now_ms += 61_000
+        l.settle(B)
+        assert trip(mut l) == "\"Done\" \"confirmed by mom\"" && money(mut l) == (60, 60)
+    }
+}
+
+test "a saga that gives up undoes what it did, last first" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        assert l.send(B, shop.trips(), "s1", plan("b")) is .Ok(_)
+        l.settle(B)
+        l.now_ms += 60_000
+        l.settle(B)
+        assert trip(mut l) == "\"Failed\" nobody confirmed" && money(mut l) == (100, 100)
+        let order: Vec<str> = []
+        for x in l.events(B, shop.trips(), "t") { if x.event is .Undone(left) { order.push("$left") } }
+        assert order == ["1", "0"]
+        let back = l.events(B, account.ACCOUNT, "b")
+        assert back[back.len() - 1].meta.command_id.ends_with(":refund-b")
+        assert l.send(B, shop.trips(), "late", hemo.signalling("t", "confirm", "x")) is .Err(.Rejected(.NotRunning))
+    }
+}
+
+test "a saga undoes only what it did" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        assert l.send(B, shop.trips(), "s1", plan("nobody")) is .Ok(_)
+        l.settle(B)
+        assert trip(mut l) == "\"Failed\" b cannot pay" && money(mut l) == (100, 100)
+    }
+}
+
+test "a saga calls another system until it answers" {
+    provide { hemo.Cell.Memory } {
+        let l = seeded()
+        assert l.send(B, shop.trips(), "s1", plan("b", "https://tell.test")) is .Ok(_)
+        l.settle(B)
+        assert l.send(B, shop.trips(), "ok", hemo.signalling("t", "confirm", "mom")) is .Ok(_)
+        let calls: u64 = 0
+        for _ in 0..4 {
+            l.settle_with(B) { r => { assert r.url == "https://tell.test" && r.headers[0].secret == "TELL_KEY"; calls += 1; if calls < 3 { hemo.Outcome.Failed("down") } else { hemo.Outcome.Answered(hemo.Response { status: 200, body: "" }) } } }
+            l.now_ms += 3000
+        }
+        assert calls == 3 && trip(mut l) == "\"Done\" \"confirmed by mom\""
+    }
+}
+
+priv fn who(id: str) -> hemo.Who { hemo.Who { id: id.clone(), roles: if id == "t" { ["teller"] } else { [] } } }
+
+/// The status, or what is to be done.
+priv fn ask(by: str, method: str, path: str, query: Vec<hemo.Pair>, body: str = "") -> str {
+    let c = hemo.Call { method: method.clone(), path: path.split("/"), params: hemo.Params { all: query.clone() }, key: "k", body: body.clone(), who: who(by) }
+    match hemo.route(B, c) {
+        .Answer(r) => "${r.status}", .Object { stream, .. } => "object $stream", .Watch { stream, .. } => "watch $stream",
+        .Read { first, .. } => match first { .Some(f) => "read after ${f.stream}", .None => "read" }, .PokeAll { .. } => "poke",
+    }
+}
+
+priv fn id(x: str) -> Vec<hemo.Pair> { [hemo.Pair { name: "id", value: x.clone() }] }
+
+test "access is refused unless it was given" {
+    let take = "{\"Withdraw\":{\"id\":\"ann\",\"amount\":1}}"
+    let give = "{\"Deposit\":{\"id\":\"ann\",\"amount\":1}}"
+    assert ask("ann", "POST", "commands/account", [], take) == "object account/ann"
+    assert ask("bob", "POST", "commands/account", [], take) == "403" && ask("", "POST", "commands/account", [], take) == "401"
+    assert ask("ann", "POST", "commands/account", [], give) == "403" && ask("t", "POST", "commands/account", [], give) == "object account/ann"
+    assert ask("ann", "GET", "events/account", id("ann")) == "object account/ann" && ask("ann", "GET", "events/account", id("bob")) == "403"
+    assert ask("ann", "GET", "events/account/watch", id("ann")) == "watch account/ann" && ask("ann", "GET", "state/order", id("ann")) == "403"
+    assert ask("ann", "DELETE", "instances/account", id("ann")) == "403" && ask("t", "DELETE", "instances/account", id("ann")) == "object account/ann"
+    assert ask("ann", "POST", "poke", []) == "403" && ask("t", "POST", "poke", []) == "poke"
+    assert ask("ann", "GET", "queries/summary", id("ann")) == "read" && ask("ann", "GET", "queries/summary", id("bob")) == "403" && ask("ann", "GET", "queries/total", []) == "403"
+    assert ask("t", "GET", "queries/summary", [hemo.Pair { name: "id", value: "a:b" }, hemo.Pair { name: "at_least", value: "account/a:b:3" }]) == "read after account/a:b"
+}
+
+test "bad requests are told so" {
+    for x in ["", "nope", "commands", "commands/nope", "events/account/x", "queries/nope", "state/nope", "a/b/c/d"] { assert ask("t", "GET", x, id("a")) == "404" }
+    assert ask("t", "GET", "state/account", []) == "400" && ask("t", "GET", "queries/summary", []) == "400"
+    assert ask("t", "GET", "events/account", [hemo.Pair { name: "id", value: "a" }, hemo.Pair { name: "after", value: "x" }]) == "400"
+    for x in ["", "{}", "{\"Open\":{\"id\":\"\"}}"] { assert ask("t", "POST", "commands/account", [], x) == "400" }
+    // Nobody can end a saga for it.
+    assert ask("t", "POST", "commands/trip", [], std.json.encode<hemo.SagaCommand>(.Finish { id: "t", output: "\"x\"" })) == "400"
+    assert ask("t", "POST", "commands/trip", [], std.json.encode<hemo.SagaCommand>(hemo.signalling("t", "confirm", "x"))) == "object trip/t"
+}

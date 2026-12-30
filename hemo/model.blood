@@ -1,5 +1,5 @@
-/// Turns typed aggregates and policies into questions about JSON, so that one worker, one
-/// HTTP server and one installer can serve every model. Still pure.
+/// Turns typed aggregates and their consumers into questions about JSON, so that one piece of code can run
+/// every model. Still pure.
 namespace hemo
 
 /// Everything a program is made of. List each aggregate once; its consumers come with it.
@@ -7,41 +7,35 @@ pub trait Model {
     fn parts(m: Self, mut p: Parts);
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Role {
-    /// Run by `turn`.
-    Policy
-    /// Run by the program itself, with `consume`.
-    Tap
+    /// `target` is the aggregate it sends to.
+    Policy { target: str }
+    Projection { tables: Vec<str> }
+    /// `binding` is the name the Worker knows the queue by.
+    Queue { binding: str }
 }
 
 @derive(Eq, Show)
-pub struct Consumer {
-    pub name: str
-    pub role: Role
-    pub retry: Retry
-    /// Always `Now` for a policy.
-    pub since: Since
-    /// The aggregate a policy sends to.
-    pub target: Option<str>
-}
+pub struct Consumer { pub name: str, pub role: Role }
 
 @derive(Eq, Show)
 pub struct About {
     pub kind: str
     pub state_version: u64
     pub consumers: Vec<Consumer>
+    pub saga: bool
 }
 
-/// Who gets one event, by consumer and key.
+/// One stored event.
 @derive(Eq, Show, std.Json)
-pub struct Route { pub consumer: str, pub key: str }
+pub struct Entry { pub meta: Meta, pub event: str }
 
 @derive(Eq, Show)
 pub enum Act {
     Send { kind: str, command: str }
-    Schedule { kind: str, id: str, at_ms: u64, command: str }
-    Unschedule { kind: str, id: str }
+    Schedule { id: str, delay_ms: u64, kind: str, command: str }
+    Unschedule { id: str }
 }
 
 /// A question to the model. `kind` is an aggregate.
@@ -51,11 +45,13 @@ pub enum Ask {
     /// The state after `entries`, from `state` or from the start.
     Fold { kind: str, state: Option<str>, entries: Vec<Entry> }
     Decide { kind: str, state: Option<str>, command: str, ctx: Ctx }
-    /// Who gets each of these events.
-    Routes { kind: str, entries: Vec<Entry> }
-    React { kind: str, consumer: str, item: Delivery }
+    React { kind: str, consumer: str, entry: Entry }
     /// What the policy tells its source about step `index`, which was rejected with `why`, or not.
-    Report { kind: str, consumer: str, item: Delivery, index: u64, why: Option<str> }
+    Report { kind: str, consumer: str, entry: Entry, index: u64, why: Option<str> }
+    Project { kind: str, consumer: str, entries: Vec<Entry> }
+    Erased { kind: str, consumer: str, id: str }
+    /// What a saga does next.
+    Advance { kind: str, id: str, state: str }
 }
 
 /// The fields a question does not concern stay empty.
@@ -69,13 +65,14 @@ pub struct Answer {
     pub text: str
     pub events: Vec<str>
     pub rejected: Option<str>
-    pub routes: Vec<Vec<Route>>
     pub acts: Vec<Act>
     pub commands: Vec<str>
+    pub statements: Vec<Stmt>
+    pub next: Next
 }
 
 pub fn Answer.empty() -> Answer {
-    Answer { known: false, fault: .None, about: [], text: "", events: [], rejected: .None, routes: [], acts: [], commands: [] }
+    Answer { known: false, fault: .None, about: [], text: "", events: [], rejected: .None, acts: [], commands: [], statements: [], next: .Wait }
 }
 
 pub struct Parts { priv ask: Ask, priv answer: Answer }
@@ -87,12 +84,12 @@ pub fn answer<M: Model>(m: M, move ask: Ask) -> Answer {
     p.answer
 }
 
-pub fn Parts.aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
+pub fn Parts.aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(mut p: Parts, h: Of<A, S, C, E, R>) {
     answer_aggregate(h, p.ask, mut p.answer)
 }
 
 /// Asks one aggregate. Commands sent with a typed handle and through a model both end up here.
-pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json, R: std.Json>(h: Of<A, S, C, E, R>, ask: Ask, mut out: Answer) {
+pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(h: Of<A, S, C, E, R>, ask: Ask, mut out: Answer) {
     let me = Aggregate.kind(h.it)
     match ask {
         .Key { kind, command } => {
@@ -111,7 +108,6 @@ pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Jso
                 let e = std.json.decode<E>(x.event) ?? { out.fault = .Some("event does not decode: ${x.meta.stream} ${x.meta.seq}"); return }
                 s = Aggregate.evolve(h.it, s, e, x.meta)
             }
-            if entries.len() > 0 && Aggregate.invariant(h.it, s) is .Some(why) { out.rejected = .Some(why.clone()) }
             out.text = std.json.encode<S>(s)
         }
         .Decide { kind, state, command, ctx } => {
@@ -124,12 +120,22 @@ pub fn answer_aggregate<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Jso
                 .Ok(events) => advance(h, s, events, ctx, mut out),
             }
         }
-        _ => {
-            let w = wire_for<C, E>(ask, me)
-            Subscribers.wire(h.it, mut w)
-            w.finish(mut out, About { kind: move me, state_version: Aggregate.state_version(h.it), consumers: [] })
-        }
+        _ => ask_consumers(h, ask, mut out),
     }
+}
+
+priv fn ask_consumers<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S, C, E: std.Json + std.Storable, R>(h: Of<A, S, C, E, R>, ask: Ask, mut out: Answer) {
+    let me = Aggregate.kind(h.it)
+    let w = Wire<C, E> { events: [], metas: [], job: .None, consumers: [], out: Answer.empty() }
+    w.ask(ask, me)
+    Subscribers.wire(h.it, mut w)
+    w.finish(mut out, About { kind: move me, state_version: Aggregate.state_version(h.it), consumers: [], saga: false })
+}
+
+priv fn ask_one<A: Aggregate<S, C, E, R> + Subscribers<C, E>, S: std.Json, C: std.Json + Keyed, E: std.Json + std.Storable, R: std.Json>(h: Of<A, S, C, E, R>, q: Ask) -> Answer {
+    let out = Answer.empty()
+    answer_aggregate(h, q, mut out)
+    out
 }
 
 priv fn state_from<A: Aggregate<S, C, E, R>, S: std.Json, C, E, R>(h: Of<A, S, C, E, R>, state: Option<str>) -> Option<S> {
@@ -158,79 +164,50 @@ priv fn meta_for(ctx: Ctx, i: u64, root: str) -> Meta {
     Meta { stream: ctx.stream.clone(), seq: ctx.version + i + 1, at_ms: ctx.now_ms, command_id: ctx.command_id.clone(), actor: ctx.actor.clone(), root: root.clone() }
 }
 
-/// What a command would do to a state, without a store. For showing a result before it is confirmed.
-/// `ctx.now_ms` and `ctx.version` are guesses, so rules about time may come out otherwise.
-pub fn predict<A: Aggregate<S, C, E, R>, S, C, E, R>(h: Of<A, S, C, E, R>, move s: S, c: C, ctx: Ctx) -> Result<S, R> {
-    match move Aggregate.decide(h.it, s, c, ctx) {
-        .Err(why) => .Err(move why),
-        .Ok(events) => {
-            for i in 0..events.len() { s = Aggregate.evolve(h.it, s, events[i], meta_for(ctx, i, ctx.command_id)) }
-            .Ok(move s)
-        }
-    }
-}
-
 /// Collects one source's consumers, and lets the one that is asked answer.
 pub struct Wire<C, E> {
-    priv kind: str
-    /// Decoded once for all consumers. Empty when the question is not about events.
+    /// Empty when the question is not about events.
     priv events: Vec<E>
     priv metas: Vec<Meta>
-    priv job: Job
+    priv job: Errand
     priv consumers: Vec<Consumer>
-    priv routes: Vec<Vec<Route>>
     priv out: Answer
 }
 
-priv enum Job {
+priv enum Errand {
     None
     About
-    Routes
     React { consumer: str }
     Report { consumer: str, index: u64, why: Option<str> }
+    Project { consumer: str }
+    Erased { consumer: str, id: str }
 }
 
-priv fn wire_for<C, E: std.Json>(ask: Ask, me: str) -> Wire<C, E> {
-    let w = Wire<C, E> { kind: me.clone(), events: [], metas: [], job: .None, consumers: [], routes: [], out: Answer.empty() }
+priv fn Wire.ask<C, E: std.Json>(mut w: Wire<C, E>, ask: Ask, me: str) {
     match ask {
         .About => { w.job = .About }
-        .Routes { kind, entries } => {
-            if kind != me { return w }
-            w.job = .Routes
-            w.out.known = true
-            for x in entries {
-                if !w.add(x.event, x.meta) { break }
-                w.routes.push([])
-            }
+        .React { kind, consumer, entry } => if kind == me && w.add(entry) { w.job = .React { consumer: consumer.clone() } },
+        .Report { kind, consumer, entry, index, why } => if kind == me && w.add(entry) { w.job = .Report { consumer: consumer.clone(), index, why: why.clone() } },
+        .Project { kind, consumer, entries } => {
+            if kind != me { return }
+            for x in entries { if !w.add(x) { return } }
+            w.job = .Project { consumer: consumer.clone() }
         }
-        .React { kind, consumer, item } => {
-            if kind != me { return w }
-            if w.add(item.event, item.meta) { w.job = .React { consumer: consumer.clone() } } else { w.out.known = true }
-        }
-        .Report { kind, consumer, item, index, why } => {
-            if kind != me { return w }
-            if w.add(item.event, item.meta) { w.job = .Report { consumer: consumer.clone(), index, why: why.clone() } } else { w.out.known = true }
-        }
+        .Erased { kind, consumer, id } => if kind == me { w.job = .Erased { consumer: consumer.clone(), id: id.clone() } },
         _ => (),
     }
-    w
 }
 
-priv fn Wire.add<C, E: std.Json>(mut w: Wire<C, E>, event: str, m: Meta) -> bool {
-    match move (try std.json.decode<E>(event)) {
-        .Ok(e) => { w.events.push(move e); w.metas.push(m.clone()); true }
-        .Err(_) => { w.out.fault = .Some("event does not decode: ${m.stream} ${m.seq}"); false }
+priv fn Wire.add<C, E: std.Json>(mut w: Wire<C, E>, x: Entry) -> bool {
+    match move (try std.json.decode<E>(x.event)) {
+        .Ok(e) => { w.events.push(move e); w.metas.push(x.meta.clone()); true }
+        .Err(_) => { w.out.known = true; w.out.fault = .Some("event does not decode: ${x.meta.stream} ${x.meta.seq}"); false }
     }
 }
 
 priv fn Wire.finish<C, E>(move w: Wire<C, E>, mut out: Answer, move about: About) {
-    let Wire { job, consumers, routes, out: mine, .. } = move w
-    match job {
-        .None => { if mine.known { out = move mine } }
-        .About => { about.consumers = move consumers; out.about.push(move about) }
-        .Routes => { out = move mine; out.routes = move routes }
-        _ => { if mine.known { out = move mine } }
-    }
+    let Wire { job, consumers, out: mine, .. } = move w
+    if job is .About { about.consumers = move consumers; out.about.push(move about) } else if mine.known { out = move mine }
 }
 
 /// A policy on this source whose commands go to `target`.
@@ -238,20 +215,15 @@ pub fn Wire.policy<P: Policy<E, D, Q, C>, A: Aggregate<S, D, T, Q>, S, D: std.Js
     let name = Policy.name(p)
     let to = Aggregate.kind(target.it)
     match w.job {
-        .About => w.consumers.push(Consumer { name: move name, role: .Policy, retry: Policy.retry(p), since: .Now, target: .Some(move to) }),
-        .Routes => {
-            for i in 0..w.events.len() {
-                for key in Policy.keys(p, w.events[i], w.metas[i]) { w.routes[i].push(Route { consumer: name.clone(), key: key.clone() }) }
-            }
-        }
+        .About => w.consumers.push(Consumer { name: move name, role: .Policy { target: move to } }),
         .React { consumer } => {
             if consumer != name { return }
             w.out.known = true
             for step in Policy.react(p, w.events[0], w.metas[0]) {
                 w.out.acts.push(match step {
                     .Send(c) => .Send { kind: to.clone(), command: std.json.encode<D>(c) },
-                    .After { id, delay_ms, command } => .Schedule { kind: to.clone(), id: "$name:$id", at_ms: w.metas[0].at_ms + delay_ms, command: std.json.encode<D>(command) },
-                    .Cancel(id) => .Unschedule { kind: to.clone(), id: "$name:$id" },
+                    .After { id, delay_ms, command } => .Schedule { id: "$name:$id", delay_ms, kind: to.clone(), command: std.json.encode<D>(command) },
+                    .Cancel(id) => .Unschedule { id: "$name:$id" },
                 })
             }
         }
@@ -274,19 +246,49 @@ pub fn Wire.policy<P: Policy<E, D, Q, C>, A: Aggregate<S, D, T, Q>, S, D: std.Js
     }
 }
 
-/// Every event of this source, for the program to handle with `consume`: a projection in a database of
-/// its choice, or any other effect. Keyed by stream, so that a stream's events come in order.
-pub fn Wire.tap<C, E>(mut w: Wire<C, E>, name: str, since: Since = .Now) { w.tap_if(name, since) { _e, _m => true } }
-
-/// Like `tap`, for some of the events.
-pub fn Wire.tap_if<C, E>(mut w: Wire<C, E>, name: str, since: Since, wanted: (E, Meta) -> bool) {
+pub fn Wire.projection<P: Projection<E>, C, E>(mut w: Wire<C, E>, p: P) {
+    let name = Projection.name(p)
     match w.job {
-        .About => w.consumers.push(Consumer { name: name.clone(), role: .Tap, retry: Retry {}, since, target: .None }),
-        .Routes => {
-            for i in 0..w.events.len() {
-                if wanted(w.events[i], w.metas[i]) { w.routes[i].push(Route { consumer: name.clone(), key: w.metas[i].stream.clone() }) }
-            }
+        .About => w.consumers.push(Consumer { name: move name, role: .Projection { tables: Projection.tables(p) } }),
+        .Project { consumer } => {
+            if consumer != name { return }
+            w.out.known = true
+            for i in 0..w.events.len() { w.out.statements.append_move(Projection.project(p, w.events[i], w.metas[i])) }
+        }
+        .Erased { consumer, id } => {
+            if consumer != name { return }
+            w.out.known = true
+            w.out.statements = Projection.erased(p, id)
         }
         _ => (),
     }
+}
+
+/// Puts every event from now on in a Cloudflare Queue, as `{"meta": .., "event": ..}`, for anything outside
+/// the model. `binding` is the queue's in the Worker. At least once: skip by `stream` and `seq`.
+pub fn Wire.queue<C, E>(mut w: Wire<C, E>, name: str, binding: str) {
+    if w.job is .About { w.consumers.push(Consumer { name: name.clone(), role: .Queue { binding: binding.clone() } }) }
+}
+
+/// Mistakes in how a model is put together, in words. Empty is good. Worth a test of its own.
+pub fn check<M: Model>(m: M) -> Vec<str> {
+    let all = answer(m, .About).about
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    let names: Vec<str> = []
+    for a in all {
+        if kinds.contains(a.kind) { out.push("${a.kind} is listed twice") }
+        if a.kind == "" || a.kind.contains("/") { out.push("\"${a.kind}\" cannot be a kind") }
+        kinds.push(a.kind.clone())
+        for c in a.consumers {
+            if names.contains(c.name) { out.push("two consumers are called ${c.name}") }
+            names.push(c.name.clone())
+        }
+    }
+    for a in all {
+        for c in a.consumers {
+            if c.role is .Policy { target } && !kinds.contains(target) { out.push("${c.name} sends commands to $target, which the model does not have") }
+        }
+    }
+    out
 }

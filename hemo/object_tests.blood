@@ -1,0 +1,224 @@
+/// What an object does when things go wrong.
+namespace hemo
+
+@derive(Eq, Show, std.Json)
+priv struct Count { n: u64 }
+
+/// `Counter` as first released, and with `version` 2 after its state changed meaning.
+@derive(Copy)
+priv struct Counter { version: u64 = 1, late: bool = false, stubborn: bool = false }
+
+@derive(Eq, Show, std.Json, Keyed)
+priv enum Add { Add { id: str, by: u64 } }
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum TooMuch { TooMuch }
+
+impl Aggregate<Count, Add, u64, TooMuch> for Counter {
+    fn kind(_a: Self) -> str { "counter" }
+    fn state_version(a: Self) -> u64 { a.version }
+    fn initial(_a: Self) -> Count { Count { n: 0 } }
+    fn decide(_a: Self, s: Count, c: Add, _ctx: Ctx) -> Result<Vec<u64>, TooMuch> { match c { .Add { by, .. } => if s.n + by > 1000 { .Err(.TooMuch) } else { .Ok([by]) } } }
+    fn evolve(a: Self, s: Count, e: u64, _m: Meta) -> Count { Count { n: s.n + e * a.version } }
+    fn invariant(_a: Self, s: Count) -> Option<str> { if s.n == 13 { .Some("bad luck") } else { .None } }
+}
+
+impl Subscribers<Add, u64> for Counter {
+    fn wire(a: Self, mut w: Wire<Add, u64>) {
+        w.projection(Sums { name: "sums" })
+        w.policy(Echo { stubborn: a.stubborn }, of(a))
+        if a.late { w.projection(Sums { name: "late" }); w.queue("news", "NEWS") }
+    }
+}
+
+/// Adds 1 to `log` for every 7, and tells the source with 100, which it refuses when `stubborn`.
+@derive(Copy)
+priv struct Echo { stubborn: bool }
+
+impl Policy<u64, Add, TooMuch, Add> for Echo {
+    fn name(_p: Self) -> str { "echo" }
+    fn react(_p: Self, e: u64, _m: Meta) -> Vec<Step<Add>> { if e == 7 { [Step<Add>.Send(Add.Add { id: "log", by: 1 }), Step<Add>.Send(Add.Add { id: "log", by: 2 })] } else { [] } }
+    fn accepted(p: Self, _e: u64, m: Meta, _c: Add) -> Vec<Add> { [Add.Add { id: m.id(), by: if p.stubborn { 2000 } else { 100 } }] }
+}
+
+priv struct Sums { name: str }
+
+impl Projection<u64> for Sums {
+    fn name(p: Self) -> str { p.name.clone() }
+    fn tables(_p: Self) -> Vec<str> { [] }
+    fn project(p: Self, e: u64, m: Meta) -> Vec<Stmt> { if e == 0 { [] } else { [sql(p.name, [text(m.id()), .Int(e)])] } }
+    fn erased(p: Self, id: str) -> Vec<Stmt> { [sql("erase ${p.name}", [text(id)])] }
+}
+
+priv fn of(a: Counter) -> Of<Counter, Count, Add, u64, TooMuch> { Of { it: a } }
+
+@derive(Copy)
+priv struct Only { it: Counter }
+
+impl Model for Only { fn parts(m: Self, mut p: Parts) { p.aggregate(of(m.it)) } }
+
+priv fn add(mut l: Local, m: Only, command_id: str, id: str, by: u64) -> Result<u64, SendError<TooMuch>> needs { Cell } { l.send(m, of(m.it), command_id, Add.Add { id: id.clone(), by }) }
+
+priv fn total(mut l: Local, m: Only, id: str) -> u64 needs { Cell } { l.state(m, of(m.it), id).n }
+
+/// What a projection was given, added up.
+priv fn sum(l: Local, name: str) -> u64 {
+    let out: u64 = 0
+    for s in l.sql { if s.sql == name && s.args[1] is .Int(n) { out += n } }
+    out
+}
+
+const V1: Only = Only { it: Counter {} }
+
+test "a broken rule records nothing" {
+    provide { Cell.Memory } {
+        let l = local()
+        assert add(mut l, V1, "1", "x", 6) is .Ok(1)
+        assert add(mut l, V1, "2", "x", 7) is .Err(.Refused { status: 500, .. })
+        assert total(mut l, V1, "x") == 6 && l.events(V1, of(V1.it), "x").len() == 1
+        assert add(mut l, V1, "2", "x", 8) is .Ok(2)
+    }
+}
+
+test "states are folded again when their meaning changes" {
+    provide { Cell.Memory } {
+        let l = local()
+        for i in 0..5 { let _ = add(mut l, V1, "$i", "x", 10) }
+        let v2 = Only { it: Counter { version: 2 } }
+        assert total(mut l, v2, "x") == 100
+        assert add(mut l, v2, "6", "x", 1) is .Ok(6)
+        assert total(mut l, v2, "x") == 102 && total(mut l, V1, "x") == 51
+    }
+}
+
+test "a consumer that is added later gets history or news" {
+    provide { Cell.Memory } {
+        let l = local()
+        for i in 0..120 { let _ = add(mut l, V1, "$i", "x", if i % 2 == 0 { 0 } else { 2 }) }
+        l.settle(V1)
+        assert sum(l, "sums") == 120 && sum(l, "late") == 0
+        let new = Only { it: Counter { late: true } }
+        let _ = l.call(new, "counter/x", .Poke)
+        l.settle(new)
+        assert sum(l, "sums") == 120 && sum(l, "late") == 120 && l.messages.len() == 0
+        let _ = add(mut l, new, "last", "x", 5)
+        l.settle(new)
+        assert sum(l, "late") == 125 && l.messages.len() == 1
+        assert l.call(new, "counter/x", .Seen { consumer: "late", version: 121 }).body == "true"
+        assert l.call(new, "counter/x", .Seen { consumer: "late", version: 122 }).body == "false"
+    }
+}
+
+test "a projection finds its place again, whatever D1 remembers" {
+    provide { Cell.Memory } {
+        let l = local()
+        let _ = add(mut l, V1, "1", "x", 1)
+        let _ = add(mut l, V1, "2", "x", 0)
+        // The transaction is committed, and the answer is lost.
+        l.crash(V1)
+        assert sum(l, "sums") == 1
+        let _ = add(mut l, V1, "3", "x", 4)
+        l.settle(V1)
+        assert sum(l, "sums") == 5
+        // Emptied, to build it anew.
+        l.sql = []
+        l.progress = Map.new()
+        l.settle(V1)
+        assert sum(l, "sums") == 0
+        let _ = l.call(V1, "counter/x", .Poke)
+        l.settle(V1)
+        assert sum(l, "sums") == 5
+    }
+}
+
+test "a failing policy is tried again, repeats nothing, and holds up nobody else" {
+    provide { Cell.Memory } {
+        let l = local()
+        let bad = Only { it: Counter { stubborn: true } }
+        assert add(mut l, bad, "1", "x", 7) is .Ok(1)
+        for _ in 0..50 { l.settle(bad); l.now_ms += 1000 }
+        assert total(mut l, bad, "log") == 1 && total(mut l, bad, "x") == 7 && sum(l, "sums") == 8
+        let status = l.call(bad, "counter/x", .Status).body
+        assert status.contains("its own source rejected") && status.contains("\"behind\":1")
+        // Repaired, it goes on where it was.
+        l.now_ms += 3_600_000
+        l.settle(V1)
+        assert total(mut l, V1, "log") == 3 && total(mut l, V1, "x") == 207
+    }
+}
+
+test "a scheduled command is sent once, unless it is taken back" {
+    provide { Cell.Memory } {
+        let l = local()
+        let at = l.now_ms + 5000
+        let later = Op.Schedule { id: "s", command: "{\"Add\":{\"id\":\"x\",\"by\":5}}", at_ms: at, actor: "" }
+        assert l.call(V1, "counter/x", later).body == "true" && l.call(V1, "counter/x", later).body == "false"
+        l.settle(V1)
+        assert total(mut l, V1, "x") == 0
+        l.now_ms = at
+        l.settle(V1)
+        assert total(mut l, V1, "x") == 5 && l.call(V1, "counter/x", later).body == "false"
+        assert l.call(V1, "counter/x", .Schedule { id: "s", command: "{\"Add\":{\"id\":\"x\",\"by\":5}}", at_ms: at + 1000, actor: "" }).body == "true"
+        assert l.call(V1, "counter/x", .Unschedule { id: "s" }).body == "true" && l.call(V1, "counter/x", .Unschedule { id: "s" }).body == "false"
+        l.now_ms += 5000
+        l.settle(V1)
+        assert total(mut l, V1, "x") == 5
+        assert l.call(V1, "counter/y", later).status == 400
+    }
+}
+
+test "an instance is erased once everyone has seen it, and can start anew" {
+    provide { Cell.Memory } {
+        let l = local()
+        let _ = add(mut l, V1, "1", "x", 7)
+        assert l.call(V1, "counter/x", .Erase).status == 202
+        assert add(mut l, V1, "2", "x", 1) is .Err(.Refused { status: 503, .. })
+        l.settle(V1)
+        // The policy still did its part.
+        assert total(mut l, V1, "log") == 3 && total(mut l, V1, "x") == 0
+        let erased: u64 = 0
+        for s in l.sql { if s.sql == "erase sums" { erased += 1 } }
+        assert erased == 1 && l.directory == ["counter/log"]
+        assert Cell.get("counter/x", "head") is .None && Cell.get("counter/x", "e/1") is .None
+        l.now_ms += 1
+        assert add(mut l, V1, "1", "x", 7) is .Ok(1)
+        l.settle(V1)
+        assert total(mut l, V1, "log") == 6
+    }
+}
+
+test "receipts go after their time" {
+    provide { Cell.Memory } {
+        let l = local()
+        let _ = add(mut l, V1, "1", "x", 1)
+        l.now_ms += RECEIPT_DAYS * 86_400_000
+        assert add(mut l, V1, "1", "x", 1) is .Ok(1)
+        let _ = add(mut l, V1, "2", "x", 1)
+        assert Cell.get("counter/x", "r/1") is .None && Cell.get("counter/x", "r/2") is .Some(_) && Cell.get("counter/x", "q/0") is .None
+    }
+}
+
+@derive(Copy)
+priv struct Chat {}
+
+impl Logs<str> for Chat {
+    fn name(_l: Self) -> str { "chat" }
+    fn wire(_l: Self, mut w: Wire<Append<str>, str>) { w.queue("readers", "READERS") }
+}
+
+const CHAT: Of<Log<Chat>, LogState, Append<str>, str, NoRejection> = Of<Log<Chat>, LogState, Append<str>, str, NoRejection> { it: Log<Chat> { it: Chat {} } }
+
+@derive(Copy)
+priv struct Chats {}
+
+impl Model for Chats { fn parts(_m: Self, mut p: Parts) { p.aggregate(CHAT) } }
+
+test "a log appends in order, once per id" {
+    provide { Cell.Memory } {
+        let l = local()
+        for _ in 0..2 { assert l.send(Chats {}, CHAT, "1", Append { id: "room", items: ["hi", "there"] }) is .Ok(2) }
+        assert l.send(Chats {}, CHAT, "2", Append { id: "room", items: ["bye"] }) is .Ok(3)
+        l.settle(Chats {})
+        assert l.messages.len() == 3 && l.messages[2].contains("\"event\":\"bye\"") && l.state(Chats {}, CHAT, "room").count == 3
+    }
+}

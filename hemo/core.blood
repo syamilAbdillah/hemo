@@ -62,7 +62,7 @@ pub trait Aggregate<S, C, E, R> {
 @derive(Copy)
 pub struct Of<A, S, C, E, R> { pub it: A }
 
-/// Who must see an aggregate's events. Consulted inside `send`, before the commit.
+/// Who hears of an aggregate's events.
 pub trait Subscribers<C, E> {
     fn wire(a: Self, mut w: Wire<C, E>);
 }
@@ -70,43 +70,25 @@ pub trait Subscribers<C, E> {
 /// What a policy wants done about one event.
 pub enum Step<C> {
     Send(C)
-    /// Sends `command` no sooner than `delay_ms` after the event. The same `id` again, from a later
-    /// event, replaces it; once it was sent or cancelled, that arms it anew.
+    /// Sends `command` no sooner than `delay_ms` after the event. The same `id` again, from a later event
+    /// of the same instance, replaces it while it waits.
     After { id: str, delay_ms: u64, command: C }
-    /// Best effort: the command may already be on its way, so `decide` must cope with it.
+    /// Takes back what the same instance armed with `After`. Best effort: the command may already be on
+    /// its way, so `decide` must cope with it.
     Cancel(str)
-}
-
-/// How often and how patiently to try something that fails.
-@derive(Copy, Eq, Show)
-pub struct Retry {
-    pub first_ms: u64 = 100
-    /// The delay doubles up to this.
-    pub max_ms: u64 = 300_000
-    /// After this many claims without success the key or timer is parked until someone revives it.
-    pub claims: u64 = 10
-}
-
-/// Where a new tap starts.
-@derive(Copy, Eq, Show)
-pub enum Since {
-    /// With the first event recorded after `install`. For effects, such as sending mail.
-    Now
-    /// With the first event ever. For projections.
-    Beginning
 }
 
 /// Reacts to one source's events `E` with commands `C` for another (or the same) aggregate, which
 /// may reject them with `R`. `B` is a command of the aggregate the event came from.
 ///
-/// Pure, and it must give the same steps every time: an event can be delivered more than once, and
-/// each step's command id comes from the policy's name, the event and the step's position. To change
-/// the steps of a policy that has events waiting, give it a new name.
+/// Each instance's events are handled in order, starting with the first one after the policy was
+/// deployed. Pure, and it must give the same steps every time: a step's command id comes from the
+/// policy's name, the event and the step's position, and an event can be handled again after a crash.
+/// To change the steps of a policy that has events waiting, give it a new name.
 pub trait Policy<E, C, R, B> {
+    /// Names its place in every instance's history. No other consumer may have it.
     fn name(p: Self) -> str;
-    fn retry(_p: Self) -> Retry { Retry {} }
-    /// Events that share a key are handled in order. No key: not interested.
-    fn keys(p: Self, e: E, m: Meta) -> Vec<str>;
+    /// No steps: not interested.
     fn react(p: Self, e: E, m: Meta) -> Vec<Step<C>>;
     /// What to tell the source once `c`, from a `Send`, is recorded.
     fn accepted(_p: Self, _e: E, _m: Meta, _c: C) -> Vec<B> { [] }
@@ -115,15 +97,35 @@ pub trait Policy<E, C, R, B> {
     fn rejected(_p: Self, _e: E, _m: Meta, _c: C, _why: R) -> Vec<B> { [] }
 }
 
-/// Changes history. Taps are told, so that what was built from the events can follow, see `rewrite`.
-pub trait Rewrite<E> {
-    /// The event to keep in its place, or `None` to remove it. Given its own result, it must return
-    /// it unchanged.
-    fn rewrite(r: Self, e: E, m: Meta) -> Option<E>;
+/// A value for a `?` in SQL.
+@derive(Eq, Show, std.Json)
+pub enum Arg {
+    Null
+    /// D1 hands numbers to JavaScript, so beyond 2^53 they lose digits: use `Text` there.
+    Int { value: u64 }
+    Text { value: str }
 }
 
-/// Replaces old events with a few that fold to the same state, see `compact`.
-pub trait Compaction<S, E> {
-    /// `last` is the last event so far; `last.id()` is the instance.
-    fn roll_up(c: Self, s: S, last: Meta) -> Vec<E>;
+/// One SQL statement, with a `?` for each of `args`.
+@derive(Eq, Show, std.Json)
+pub struct Stmt { pub sql: str, pub args: Vec<Arg> }
+
+pub fn sql(text: str, args: Vec<Arg>) -> Stmt { Stmt { sql: text.clone(), args: args.clone() } }
+
+pub fn text(s: str) -> Arg { .Text(s.clone()) }
+
+/// A read model in D1. Gets all history, also what was recorded before it was deployed.
+///
+/// What `project` returns runs in one transaction with a note of how far the instance's events have
+/// been handled, so each event counts exactly once: plain `total = total + ?` is right. Events of one
+/// instance come in order, those of different instances in any order, so keep a row for each and add
+/// rows up in the query.
+pub trait Projection<E> {
+    /// To change what it computes, give it a new name and new tables, and poke every instance.
+    fn name(p: Self) -> str;
+    /// `CREATE TABLE IF NOT EXISTS ..`, and indexes the same way. Run before the first use.
+    fn tables(p: Self) -> Vec<str>;
+    fn project(p: Self, e: E, m: Meta) -> Vec<Stmt>;
+    /// Removes what is kept about an instance that is erased. Can run more than once.
+    fn erased(_p: Self, _id: str) -> Vec<Stmt> { [] }
 }

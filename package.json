@@ -1,0 +1,12 @@
+{
+  "name": "hemo",
+  "version": "0.2.0",
+  "description": "Runs a Hemo model, written in Blood, on Cloudflare Workers and Durable Objects",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./hemo_worker/hemo.js",
+    "./token": "./hemo_worker/token.js"
+  },
+  "files": ["hemo_worker/*.js"]
+}

@@ -1,5 +1,5 @@
 /// Append-only logs for things that need no decision: page views, sensor readings, chat messages.
-/// The same guarantees as any aggregate, with the same policies and taps on top.
+/// The same guarantees as any aggregate, with the same policies and projections on top.
 namespace hemo
 
 /// A log of `T`s, one per id. Implement `Logs` for the consumers.
@@ -41,4 +41,4 @@ impl<L: Logs<T>, T: std.Json> Aggregate<LogState, Append<T>, T, NoRejection> for
     fn evolve(_a: Self, s: LogState, _e: T, _m: Meta) -> LogState { LogState { count: s.count + 1 } }
 }
 
-impl<L: Logs<T>, T: std.Json> Subscribers<Append<T>, T> for Log<L> { fn wire(a: Self, mut w: Wire<Append<T>, T>) { Logs.wire(a.it, mut w) } }
+impl<L: Logs<T>, T: std.Json + std.Storable> Subscribers<Append<T>, T> for Log<L> { fn wire(a: Self, mut w: Wire<Append<T>, T>) { Logs.wire(a.it, mut w) } }
